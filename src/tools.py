@@ -8,9 +8,12 @@
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
+import logging
 import os
 import shutil
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -21,6 +24,8 @@ from urllib.parse import quote
 
 from audit import AuditLogger, AuditRecord
 from package_managers import (
+    Command,
+    CommandRunner,
     DryRunNotSupportedError,
     PackageManager,
     PackageManagerError,
@@ -35,6 +40,7 @@ from safety import (
 )
 
 JsonObject = dict[str, Any]
+logger = logging.getLogger(__name__)
 
 
 class ToolError(RuntimeError):
@@ -274,6 +280,7 @@ class Tool(ABC):
                         if plan.decision.path is not None
                         else None
                     ),
+                    "backup": result.data.get("backup"),
                     "ok": result.ok,
                 },
             )
@@ -472,6 +479,66 @@ class ReadInfoTool(_PathTool):
         return ToolResult(True, f"Сведения о {path}", data)
 
 
+class ReadFileTool(_PathTool):
+    name = "read_file"
+    description = "Прочитать текстовый файл (конфиг, лог) с ограничением размера."
+    operation = Operation.READ
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "max_bytes": {
+                "type": "integer",
+                "minimum": 1024,
+                "maximum": 262144,
+                "default": 65536,
+            },
+            "tail": {"type": "boolean", "default": False},
+        },
+        "required": ["path"],
+        "additionalProperties": False,
+    }
+
+    def plan(self, arguments: Mapping[str, Any]) -> ToolPlan:
+        args = self.validate(arguments)
+        resolved = self.policy.resolve(args["path"])
+        return ToolPlan(
+            self.name,
+            args,
+            self._decision(resolved),
+            f"Прочитать {resolved}",
+            reversible=True,
+        )
+
+    def _execute(self, arguments: JsonObject, *, confirmed: bool) -> ToolResult:
+        path = self._require(arguments["path"], confirmed=confirmed)
+        if not path.is_file():
+            return ToolResult(False, f"Это не файл: {path}")
+        max_bytes = arguments["max_bytes"]
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                if arguments["tail"] and size > max_bytes:
+                    stream.seek(-max_bytes, os.SEEK_END)
+                data = stream.read(max_bytes)
+        except OSError as error:
+            return ToolResult(False, f"Не удалось прочитать {path}: {error}")
+        if b"\x00" in data:
+            return ToolResult(False, f"Файл похож на бинарный: {path}")
+        return ToolResult(
+            True,
+            f"Прочитано байт: {len(data)}",
+            {
+                "path": _json_path(path),
+                "size": size,
+                "bytes_read": len(data),
+                "truncated": size > max_bytes,
+                "tail": arguments["tail"],
+                "content": data.decode("utf-8", errors="replace"),
+            },
+        )
+
+
 class MkdirTool(_PathTool):
     name = "mkdir"
     description = "Создать каталог внутри разрешённой области."
@@ -664,6 +731,305 @@ class DeleteTool(_PathTool):
         if source.exists() or source.is_symlink():
             return ToolResult(False, f"Путь всё ещё существует: {source}")
         return ToolResult(True, f"Удалено: {source}", {"path": _json_path(source)})
+
+
+class EditFileTool(_PathTool):
+    name = "edit_file"
+    description = (
+        "Изменить текстовый файл: заменить old_text на new_text. "
+        "Для /etc требуется подтверждение."
+    )
+    operation = Operation.WRITE
+    parameters = {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "old_text": {"type": "string"},
+            "new_text": {"type": "string"},
+            "create": {"type": "boolean", "default": False},
+        },
+        "required": ["path", "new_text"],
+        "additionalProperties": False,
+    }
+    max_document_bytes: ClassVar[int] = 1_000_000
+    max_diff_lines: ClassVar[int] = 200
+
+    def __init__(
+        self,
+        policy: PathPolicy,
+        audit: AuditLogger | None = None,
+        *,
+        backup_dir: str | Path | None = None,
+        runner: CommandRunner | None = None,
+    ) -> None:
+        super().__init__(policy, audit)
+        if backup_dir is not None:
+            self.backup_dir = Path(backup_dir).expanduser()
+        elif audit is not None:
+            self.backup_dir = audit.path.parent.parent / "backups"
+        else:
+            self.backup_dir = Path.cwd() / "data" / "backups"
+        self.runner = runner or CommandRunner()
+
+    def plan(self, arguments: Mapping[str, Any]) -> ToolPlan:
+        args = self.validate(arguments)
+        source = Path(args["path"]).expanduser()
+        resolved = self.policy.resolve(source)
+        decision = self.policy.check(resolved, self.operation)
+        if decision.denied:
+            return ToolPlan(
+                self.name,
+                args,
+                decision,
+                f"Изменить {resolved}",
+                reversible=True,
+            )
+        if source.is_symlink():
+            raise ToolValidationError(f"Симлинки не редактируются: {source}")
+
+        create = args["create"]
+        old_text = args.get("old_text", "")
+        new_text = args["new_text"]
+        if create:
+            if resolved.exists():
+                raise ToolValidationError(f"Файл уже существует: {resolved}")
+            if old_text:
+                raise ToolValidationError("При create=true old_text должен быть пустым")
+            before = ""
+            after = new_text
+            summary = f"Создать {resolved}"
+        else:
+            if not old_text:
+                raise ToolValidationError("Нужен old_text или create=true")
+            if not resolved.is_file():
+                raise ToolValidationError(f"Файл не найден: {resolved}")
+            before = self._read_text(resolved)
+            count = before.count(old_text)
+            if count == 0:
+                raise ToolValidationError(f"old_text не найден в {resolved}")
+            if count > 1:
+                raise ToolValidationError(
+                    f"old_text встречается {count} раз; нужен уникальный фрагмент"
+                )
+            after = before.replace(old_text, new_text, 1)
+            summary = f"Изменить {resolved}"
+
+        if before == after:
+            raise ToolValidationError("Изменений нет")
+        preview = self._make_diff(resolved, before, after, create=create)
+        return ToolPlan(
+            self.name,
+            args,
+            decision,
+            summary,
+            reversible=True,
+            preview=preview,
+        )
+
+    def _execute(self, arguments: JsonObject, *, confirmed: bool) -> ToolResult:
+        source = Path(arguments["path"]).expanduser()
+        path = self._require(arguments["path"], confirmed=confirmed)
+        if source.is_symlink():
+            return ToolResult(False, f"Симлинки не редактируются: {source}")
+
+        create = arguments["create"]
+        old_text = arguments.get("old_text", "")
+        new_text = arguments["new_text"]
+        existed = path.exists()
+        if create:
+            if existed:
+                return ToolResult(False, f"Файл уже существует: {path}")
+            before_bytes = b""
+            before = ""
+            after = new_text
+            mode = 0o644
+        else:
+            if not path.is_file():
+                return ToolResult(False, f"Файл не найден: {path}")
+            try:
+                before_bytes = path.read_bytes()
+                if len(before_bytes) > self.max_document_bytes:
+                    return ToolResult(False, f"Файл слишком большой: {path}")
+                if b"\x00" in before_bytes:
+                    return ToolResult(False, f"Файл похож на бинарный: {path}")
+                before = before_bytes.decode("utf-8")
+                mode = path.stat().st_mode & 0o777
+            except (OSError, UnicodeDecodeError) as error:
+                return ToolResult(False, f"Не удалось прочитать {path}: {error}")
+            count = before.count(old_text)
+            if count == 0:
+                return ToolResult(False, f"old_text не найден в {path}")
+            if count > 1:
+                return ToolResult(
+                    False,
+                    f"old_text встречается {count} раз; нужен уникальный фрагмент",
+                )
+            after = before.replace(old_text, new_text, 1)
+
+        if before == after:
+            return ToolResult(False, "Изменений нет")
+
+        try:
+            backup = self._backup(path, before_bytes) if existed else None
+        except OSError as error:
+            return ToolResult(False, f"Не удалось создать backup: {error}")
+
+        data = after.encode("utf-8")
+        try:
+            argv, returncode = self._write(path, data, mode)
+        except (PackageManagerError, OSError, ToolError) as error:
+            self._restore(path, before_bytes, backup, existed, mode)
+            return ToolResult(False, f"Не удалось записать {path}: {error}")
+
+        try:
+            current = path.read_bytes()
+        except OSError:
+            current = None
+        if current != data:
+            self._restore(path, before_bytes, backup, existed, mode)
+            return ToolResult(
+                False,
+                "Проверка после записи не прошла; файл восстановлен из backup",
+                {"path": _json_path(path), "backup": _json_path(backup) if backup else None},
+                argv=argv,
+                returncode=returncode,
+            )
+
+        return ToolResult(
+            True,
+            f"Изменено: {path}" if existed else f"Создано: {path}",
+            {
+                "path": _json_path(path),
+                "backup": _json_path(backup) if backup else None,
+                "created": not existed,
+                "bytes": len(data),
+            },
+            argv=argv,
+            returncode=returncode,
+        )
+
+    def _read_text(self, path: Path) -> str:
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise ToolValidationError(f"Не удалось прочитать {path}: {error}") from error
+        if len(data) > self.max_document_bytes:
+            raise ToolValidationError(f"Файл слишком большой: {path}")
+        if b"\x00" in data:
+            raise ToolValidationError(f"Файл похож на бинарный: {path}")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ToolValidationError(f"Файл не в UTF-8: {path}") from error
+
+    def _make_diff(self, path: Path, before: str, after: str, *, create: bool) -> str:
+        old_name = "/dev/null" if create else str(path)
+        lines = list(
+            difflib.unified_diff(
+                before.splitlines(),
+                after.splitlines(),
+                fromfile=old_name,
+                tofile=str(path),
+                lineterm="",
+            )
+        )
+        if len(lines) > self.max_diff_lines:
+            lines = lines[: self.max_diff_lines] + ["… diff обрезан"]
+        return "\n".join(lines)
+
+    def _backup(self, path: Path, content: bytes) -> Path:
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+        directory = self.backup_dir / stamp
+        directory.mkdir(parents=True, exist_ok=True)
+        candidate = directory / (path.name or "file")
+        index = 1
+        while candidate.exists():
+            candidate = directory / f"{path.name or 'file'}.{index}"
+            index += 1
+        candidate.write_bytes(content)
+        return candidate
+
+    def _needs_root(self, path: Path) -> bool:
+        resolved = path.resolve(strict=False)
+        return resolved == Path("/etc") or Path("/etc") in resolved.parents
+
+    def _write(
+        self, path: Path, data: bytes, mode: int
+    ) -> tuple[tuple[str, ...], int | None]:
+        if self._needs_root(path):
+            temp_name = self._write_temp(data)
+            try:
+                command = Command(
+                    ("install", "-m", format(mode, "o"), temp_name, str(path)),
+                    requires_root=True,
+                )
+                result = self.runner.run(command)
+            finally:
+                Path(temp_name).unlink(missing_ok=True)
+            if not result.success:
+                detail = result.stderr.strip() or result.stdout.strip() or "нет вывода"
+                raise ToolError(f"install вернул код {result.returncode}: {detail}")
+            return result.argv, result.returncode
+
+        parent = path.parent
+        if not parent.is_dir():
+            raise ToolError(f"Каталог не существует: {parent}")
+        descriptor, temp_name = tempfile.mkstemp(
+            dir=parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temp_name, mode)
+            os.replace(temp_name, path)
+        except OSError:
+            Path(temp_name).unlink(missing_ok=True)
+            raise
+        return (), None
+
+    def _write_temp(self, data: bytes) -> str:
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        descriptor, temp_name = tempfile.mkstemp(dir=self.backup_dir, suffix=".new")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+        return temp_name
+
+    def _restore(
+        self,
+        path: Path,
+        content: bytes,
+        backup: Path | None,
+        existed: bool,
+        mode: int,
+    ) -> None:
+        if not existed:
+            path.unlink(missing_ok=True)
+            return
+        if backup is None:
+            return
+        try:
+            if self._needs_root(path):
+                command = Command(
+                    ("install", "-m", format(mode, "o"), str(backup), str(path)),
+                    requires_root=True,
+                )
+                self.runner.run(command)
+            else:
+                descriptor, temp_name = tempfile.mkstemp(
+                    dir=path.parent,
+                    prefix=f".{path.name}.",
+                    suffix=".restore",
+                )
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(content)
+                os.chmod(temp_name, mode)
+                os.replace(temp_name, path)
+        except (OSError, PackageManagerError):
+            logger.exception("Не удалось восстановить %s из backup", path)
 
 
 class PackageTool(Tool):
@@ -1027,6 +1393,7 @@ def default_tools(
     manager: PackageManager | None = None,
     audit: AuditLogger | None = None,
     trash_dir: str | Path | None = None,
+    backup_dir: str | Path | None = None,
 ) -> list[Tool]:
     """Собрать стандартный набор инструментов этапа 3."""
     policy = policy or PathPolicy()
@@ -1034,7 +1401,9 @@ def default_tools(
         FindFilesTool(policy, audit),
         ListDirTool(policy, audit),
         ReadInfoTool(policy, audit),
+        ReadFileTool(policy, audit),
         MkdirTool(policy, audit),
+        EditFileTool(policy, audit, backup_dir=backup_dir),
         MoveToTrashTool(policy, audit, trash_dir=trash_dir),
         DeleteTool(policy, audit),
     ]

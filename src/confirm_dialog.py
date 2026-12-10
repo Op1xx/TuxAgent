@@ -36,8 +36,15 @@ class ConfirmDialog(QDialog):
                 "Нет. Изменения необратимы: восстановить данные автоматически не получится."
             )
         self.riskLabel.setText(reason or "Операция изменяет состояние системы.")
-        self.previewLabel.setText(preview or "Предпросмотр команды недоступен.")
-        self.previewLabel.setVisible(bool(preview))
+        is_diff = preview.startswith("---") or "\n+++ " in preview
+        if is_diff:
+            self.diffView.setPlainText(preview)
+            self.diffView.setVisible(True)
+            self.previewLabel.setVisible(False)
+        else:
+            self.diffView.setVisible(False)
+            self.previewLabel.setText(preview or "Предпросмотр команды недоступен.")
+            self.previewLabel.setVisible(bool(preview))
         self.btnClose.clicked.connect(self.reject)
         self.cancelBtn.clicked.connect(self.reject)
         self.executeBtn.clicked.connect(self.accept)

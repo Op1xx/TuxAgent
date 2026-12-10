@@ -16,6 +16,7 @@ from safety import (
 )
 from tools import (
     DeleteTool,
+    EditFileTool,
     FindFilesTool,
     ListDirTool,
     MkdirTool,
@@ -25,6 +26,7 @@ from tools import (
     PackageRemoveTool,
     PackageSearchTool,
     PackageUpdateIndexTool,
+    ReadFileTool,
     ReadInfoTool,
     ToolError,
     ToolRegistry,
@@ -95,6 +97,23 @@ class FakePackageManager:
         if self.fail_search:
             raise PackageManagerError("search failed")
         return [PackageSearchResult("vlc", "медиаплеер")]
+
+
+class FakePrivilegedRunner:
+    """Подменяет pkexec/install, чтобы проверить root-путь без /etc."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.commands: list[Command] = []
+
+    def run(self, command: Command, timeout: float | None = None) -> CommandResult:
+        self.commands.append(command)
+        if self.fail:
+            return CommandResult(command.argv, 1, stderr="fake install failed")
+        source = Path(command.argv[-2])
+        target = Path(command.argv[-1])
+        target.write_bytes(source.read_bytes())
+        return CommandResult(command.argv, 0)
 
 
 @pytest.fixture
@@ -245,6 +264,150 @@ def test_read_info_and_mkdir(policy: PathPolicy, home: Path) -> None:
     assert "уже существует" in again.message
 
 
+def test_read_file_content_tail_and_binary(policy: PathPolicy, home: Path) -> None:
+    file = home / "app.conf"
+    file.write_text("key=old\nother=1\n", encoding="utf-8")
+    tool = ReadFileTool(policy)
+
+    result = tool.execute(tool.plan({"path": str(file)}))
+    assert result.ok
+    assert "key=old" in result.data["content"]
+    assert result.data["truncated"] is False
+
+    large = home / "large.log"
+    large.write_bytes(b"a" * 1500 + b"b" * 100)
+    tail = tool.execute(tool.plan({"path": str(large), "max_bytes": 1024, "tail": True}))
+    assert tail.ok
+    assert tail.data["truncated"] is True
+    assert tail.data["content"].endswith("b" * 100)
+
+    binary = home / "binary.dat"
+    binary.write_bytes(b"\x00\x01")
+    bad = tool.execute(tool.plan({"path": str(binary)}))
+    assert not bad.ok
+    assert "бинарный" in bad.message
+
+
+def test_edit_file_backup_diff_and_execute(
+    policy: PathPolicy, home: Path, tmp_path: Path
+) -> None:
+    file = home / "app.conf"
+    file.write_text("key=old\nother=1\n", encoding="utf-8")
+    backups = tmp_path / "backups"
+    tool = EditFileTool(policy, backup_dir=backups)
+
+    plan = tool.plan(
+        {"path": str(file), "old_text": "key=old", "new_text": "key=new"}
+    )
+    assert not plan.requires_confirmation
+    assert plan.reversible
+    assert "---" in plan.preview
+    assert "+key=new" in plan.preview
+
+    result = tool.execute(plan)
+    assert result.ok
+    assert file.read_text(encoding="utf-8") == "key=new\nother=1\n"
+    backup = Path(result.data["backup"])
+    assert backup.is_file()
+    assert backup.read_text(encoding="utf-8") == "key=old\nother=1\n"
+
+
+def test_edit_file_requires_unique_old_text_and_supports_create(
+    policy: PathPolicy, home: Path, tmp_path: Path
+) -> None:
+    file = home / "dup.conf"
+    file.write_text("x\nx\n", encoding="utf-8")
+    tool = EditFileTool(policy, backup_dir=tmp_path / "backups")
+
+    with pytest.raises(ToolValidationError, match="2 раз"):
+        tool.plan({"path": str(file), "old_text": "x", "new_text": "y"})
+
+    new_file = home / "new.conf"
+    plan = tool.plan({"path": str(new_file), "new_text": "a=1\n", "create": True})
+    assert plan.preview.startswith("--- /dev/null")
+    result = tool.execute(plan)
+    assert result.ok
+    assert new_file.read_text(encoding="utf-8") == "a=1\n"
+    assert result.data["backup"] is None
+
+
+def test_edit_file_etc_requires_confirmation_and_sensitive_files_are_denied(
+    policy: PathPolicy, tmp_path: Path
+) -> None:
+    tool = EditFileTool(policy, backup_dir=tmp_path / "backups")
+
+    plan = tool.plan(
+        {
+            "path": "/etc/tuxagent-spike-does-not-exist.conf",
+            "new_text": "x\n",
+            "create": True,
+        }
+    )
+    assert plan.requires_confirmation
+    assert plan.reversible
+
+    denied = tool.plan({"path": "/etc/sudoers", "old_text": "x", "new_text": "y"})
+    assert denied.denied
+    with pytest.raises(PolicyDeniedError):
+        tool.execute(denied, confirmed=True)
+
+    outside = tool.plan({"path": "/usr/bin/tool", "old_text": "x", "new_text": "y"})
+    assert outside.denied
+
+
+def test_edit_file_privileged_path_uses_install_runner(
+    policy: PathPolicy, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = home / "etc.conf"
+    file.write_text("old\n", encoding="utf-8")
+    runner = FakePrivilegedRunner()
+    tool = EditFileTool(policy, backup_dir=tmp_path / "backups", runner=runner)
+    monkeypatch.setattr(tool, "_needs_root", lambda path: True)
+
+    plan = tool.plan({"path": str(file), "old_text": "old", "new_text": "new"})
+    result = tool.execute(plan)
+
+    assert result.ok
+    assert file.read_text(encoding="utf-8") == "new\n"
+    assert runner.commands
+    assert runner.commands[0].requires_root
+    assert runner.commands[0].argv[0] == "install"
+
+
+def test_edit_file_privileged_failure_keeps_original(
+    policy: PathPolicy, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = home / "etc.conf"
+    file.write_text("old\n", encoding="utf-8")
+    runner = FakePrivilegedRunner(fail=True)
+    tool = EditFileTool(policy, backup_dir=tmp_path / "backups", runner=runner)
+    monkeypatch.setattr(tool, "_needs_root", lambda path: True)
+
+    plan = tool.plan({"path": str(file), "old_text": "old", "new_text": "new"})
+    result = tool.execute(plan)
+
+    assert not result.ok
+    assert file.read_text(encoding="utf-8") == "old\n"
+
+
+def test_edit_file_rejects_symlinks_and_binary(
+    policy: PathPolicy, home: Path, tmp_path: Path
+) -> None:
+    target = home / "target.conf"
+    target.write_text("x\n", encoding="utf-8")
+    link = home / "link.conf"
+    link.symlink_to(target)
+    tool = EditFileTool(policy, backup_dir=tmp_path / "backups")
+
+    with pytest.raises(ToolValidationError, match="Симлинки"):
+        tool.plan({"path": str(link), "old_text": "x", "new_text": "y"})
+
+    binary = home / "binary.dat"
+    binary.write_bytes(b"\x00\x01")
+    with pytest.raises(ToolValidationError, match="бинарный"):
+        tool.plan({"path": str(binary), "old_text": "x", "new_text": "y"})
+
+
 def test_mkdir_outside_allowed_requires_confirmation(policy: PathPolicy, tmp_path: Path) -> None:
     maker = MkdirTool(policy)
     plan = maker.plan({"path": str(tmp_path / "outside")})
@@ -311,7 +474,7 @@ def test_root_recursive_delete_is_denied(policy: PathPolicy) -> None:
         deleter.execute(plan, confirmed=True)
 
 
-def test_delete_outside_home_and_symlink_escape_are_denied(
+def test_delete_outside_home_requires_confirmation_and_symlink_escape_is_checked(
     policy: PathPolicy, home: Path, tmp_path: Path
 ) -> None:
     outside = tmp_path / "outside.txt"
@@ -319,15 +482,28 @@ def test_delete_outside_home_and_symlink_escape_are_denied(
     deleter = DeleteTool(policy)
     plan = deleter.plan({"path": str(outside)})
 
-    assert plan.denied
-    with pytest.raises(PolicyDeniedError):
+    assert plan.requires_confirmation
+    with pytest.raises(ConfirmationRequiredError):
         deleter.execute(plan)
+    result = deleter.execute(plan, confirmed=True)
+    assert result.ok
+    assert not outside.exists()
 
     link = home / "link.txt"
     link.symlink_to(outside)
     link_plan = deleter.plan({"path": str(link)})
-    assert link_plan.denied
-    assert link.exists()
+    assert link_plan.requires_confirmation
+    link_result = deleter.execute(link_plan, confirmed=True)
+    assert link_result.ok
+    assert not link.is_symlink()
+
+    etc_link = home / "etc-link"
+    etc_link.symlink_to("/etc", target_is_directory=True)
+    etc_plan = deleter.plan({"path": str(etc_link)})
+    assert etc_plan.denied
+    with pytest.raises(PolicyDeniedError):
+        deleter.execute(etc_plan, confirmed=True)
+    assert etc_link.exists()
 
 
 def test_delete_symlink_inside_home_removes_link_not_target(
@@ -399,7 +575,16 @@ def test_registry_reports_schemas_and_rejects_unknown(policy: PathPolicy) -> Non
     registry = ToolRegistry(default_tools(policy=policy))
 
     names = {schema["name"] for schema in registry.schemas()}
-    assert {"find_files", "list_dir", "read_info", "mkdir", "move_to_trash", "delete"} <= names
+    assert {
+        "find_files",
+        "list_dir",
+        "read_info",
+        "read_file",
+        "mkdir",
+        "edit_file",
+        "move_to_trash",
+        "delete",
+    } <= names
 
     with pytest.raises(ToolError, match="Неизвестный инструмент"):
         registry.get("rm_rf")

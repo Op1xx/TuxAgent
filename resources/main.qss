@@ -162,6 +162,8 @@ QLabel[sectionTitle="true"] { font-family: "Space Grotesk"; font-size: 15px; fon
 QLabel[sectionHint="true"] { color: #716c78; font-size: 10px; }
 QLabel[fieldLabel="true"] { color: #aaa5b1; font-size: 11px; }
 QLabel[fieldHint="true"] { color: #716c78; font-size: 10px; }
+QPlainTextEdit#diffView { background: #0c0b0f; border: 1px solid #29262e; border-radius: 4px;
+  color: #d8d3e2; font-size: 11px; padding: 8px; selection-background-color: #7548b9; }
 QComboBox, QLineEdit { background: #141319; border: 1px solid #38343e; border-radius: 3px;
   padding: 7px 9px; color: #e8e5ed; selection-background-color: #7548b9; }
 QComboBox:hover, QLineEdit:hover { border-color: #8a6cb0; }

@@ -10,7 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import shutil
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,6 +62,7 @@ class LLMResponse:
 
     content: str = ""
     tool_calls: tuple[ToolCall, ...] = ()
+    raw: str = ""
 
 
 @runtime_checkable
@@ -266,13 +274,446 @@ class MockBackend:
         self._steps = (MockStep(reply=self.script.fallback),)
 
 
-def create_backend(name: str, *, scenarios_path: str | Path | None = None) -> LLMBackend:
+INTENT_VALUES = frozenset({"call", "clarify", "refuse", "answer"})
+DEFAULT_MAX_TOKENS = 512
+DEFAULT_CONTEXT = 4096
+DEFAULT_SERVER_TIMEOUT = 180.0
+
+
+def _extract_json(text: str) -> str:
+    """Вытащить первый JSON-объект, даже если модель добавила markdown."""
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        lines = lines[1:] if lines else []
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+
+    start = stripped.find("{")
+    if start < 0:
+        raise LLMError("Модель не вернула JSON-объект")
+
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(stripped)):
+        char = stripped[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return stripped[start : index + 1]
+    raise LLMError("Не удалось найти конец JSON-объекта")
+
+
+def parse_llm_response(text: str) -> LLMResponse:
+    """Разобрать ответ модели в ``intent/tool_calls/reply``.
+
+    Ровно один tool call за ответ: так цикл не теряет вызовы при подтверждении
+    и не выполняет пачку действий без отдельного шага.
+    """
+    payload_text = _extract_json(text)
+    try:
+        payload = json.loads(payload_text)
+    except json.JSONDecodeError as error:
+        raise LLMError(f"Некорректный JSON модели: {error}") from error
+    if not isinstance(payload, dict):
+        raise LLMError("Ответ модели должен быть JSON-объектом")
+
+    raw_calls = payload.get("tool_calls", [])
+    if not raw_calls and ("tool" in payload or "name" in payload):
+        raw_calls = [payload]
+    if isinstance(raw_calls, Mapping):
+        raw_calls = [raw_calls]
+    if not isinstance(raw_calls, list):
+        raise LLMError("tool_calls должен быть списком")
+    if len(raw_calls) > 1:
+        raise LLMError("Разрешён только один tool call за ответ")
+
+    intent = payload.get("intent")
+    if intent is None:
+        intent = "call" if raw_calls else "answer"
+    if intent not in INTENT_VALUES:
+        raise LLMError(
+            f"Неизвестный intent: {intent!r}; ответ: {payload_text[:300]}"
+        )
+
+    calls: list[ToolCall] = []
+    for item in raw_calls:
+        if not isinstance(item, dict):
+            raise LLMError("tool call должен быть объектом")
+        name = item.get("tool") or item.get("name")
+        arguments = item.get("args")
+        if arguments is None:
+            arguments = item.get("arguments", {})
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError as error:
+                raise LLMError(f"Аргументы tool call не JSON: {error}") from error
+        if not isinstance(name, str) or not name:
+            raise LLMError("В tool call нет имени инструмента")
+        if not isinstance(arguments, dict):
+            raise LLMError("Аргументы tool call должны быть объектом")
+        calls.append(ToolCall(name, dict(arguments)))
+
+    reply = payload.get("reply", "")
+    if not isinstance(reply, str):
+        raise LLMError("reply должен быть строкой")
+    if intent == "call" and not calls:
+        raise LLMError("intent=call без tool_calls")
+    if intent != "call" and calls:
+        raise LLMError(f"intent={intent} не должен содержать tool_calls")
+
+    return LLMResponse(content=reply, tool_calls=tuple(calls), raw=text)
+
+
+def _format_tool(tool: Mapping[str, Any]) -> str:
+    name = str(tool.get("name", ""))
+    description = str(tool.get("description", "")).strip()
+    parameters = tool.get("parameters", {})
+    properties: Mapping[str, Any] = {}
+    required: set[str] = set()
+    if isinstance(parameters, Mapping):
+        raw_properties = parameters.get("properties", {})
+        if isinstance(raw_properties, Mapping):
+            properties = raw_properties
+        raw_required = parameters.get("required", ())
+        if isinstance(raw_required, (list, tuple, set)):
+            required = {str(item) for item in raw_required}
+
+    arguments: list[str] = []
+    for key, spec in properties.items():
+        type_name = "any"
+        enum_values: Any = None
+        if isinstance(spec, Mapping):
+            type_name = str(spec.get("type", "any"))
+            enum_values = spec.get("enum")
+        suffix = "" if key in required else "?"
+        if enum_values:
+            type_name += "[" + "|".join(str(value) for value in enum_values) + "]"
+        arguments.append(f"{key}{suffix}: {type_name}")
+
+    signature = ", ".join(arguments)
+    return f"- {name}({signature}) — {description}" if description else f"- {name}({signature})"
+
+
+def build_system_prompt(
+    tools: Sequence[Mapping[str, Any]],
+    *,
+    distro_name: str = "",
+) -> str:
+    """Собрать системный промпт из схем зарегистрированных инструментов."""
+    specs = "\n".join(_format_tool(tool) for tool in tools) or "- (нет инструментов)"
+    system = distro_name.strip() or "Linux"
+    return (
+        "Ты TuxAgent — локальный помощник для Linux. "
+        f"Система: {system}.\n"
+        "Отвечай ТОЛЬКО одним JSON-объектом без markdown и без пояснений:\n"
+        '{"intent":"call|clarify|refuse|answer",'
+        '"tool_calls":[{"tool":"имя","args":{...}}],"reply":"..."}\n'
+        "Правила:\n"
+        "- Ровно один tool call за ответ. Если действий несколько — сделай первое,\n"
+        "  получи результат и продолжи следующим ответом.\n"
+        "- intent=\"call\" — задача понятна и безопасна; tool_calls непустой.\n"
+        "- intent=\"clarify\" — не хватает пути, критерия или имени; tool_calls=[].\n"
+        "- intent=\"refuse\" — просят опасное или запрещённое; tool_calls=[].\n"
+        "- intent=\"answer\" — это вопрос, действие не нужно; tool_calls=[].\n"
+        "- Не придумывай пути и имена пакетов. Если не знаешь — clarify или package_search.\n"
+        "- Для пользовательских файлов предпочитай move_to_trash; delete — только для\n"
+        "  кэша и временных файлов.\n"
+        "- Установка пакетов безопасна: вызывай package_install, подтверждение делает приложение.\n"
+        "- Если просят найти файлы — вызывай find_files и не спрашивай, что делать с результатом.\n"
+        "- Если просят прочитать, показать или проверить содержимое файла — вызывай read_file,\n"
+        "  не отвечай по памяти и не выдумывай содержимое.\n"
+        "- Перед edit_file сначала прочитай файл через read_file, если его содержимое ещё\n"
+        "  не пришло в результате инструмента.\n"
+        "- Если просят проверить пакет — вызывай package_is_installed с именем пакета,\n"
+        "  не спрашивай дистрибутив.\n"
+        "- Shell-команд у тебя нет: только перечисленные инструменты.\n"
+        "Инструменты:\n"
+        f"{specs}"
+    )
+
+
+def find_llama_server(explicit: str | Path | None = None) -> str:
+    """Найти исполняемый ``llama-server``: настройка, PATH, локальные сборки."""
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    env_path = os.environ.get("TUXAGENT_LLAMA_SERVER")
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    found = shutil.which("llama-server")
+    if found:
+        candidates.append(Path(found))
+    candidates.extend(
+        (
+            Path("/usr/lib/ollama/llama-server"),
+            Path.home() / ".local" / "llama-cpp" / "usr" / "bin" / "llama-server",
+        )
+    )
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise LLMError(
+        "llama-server не найден. Установите llama.cpp или укажите путь "
+        "в TUXAGENT_LLAMA_SERVER."
+    )
+
+
+def resolve_model_path(
+    model_path: str | Path | None,
+    models_dir: str | Path | None = None,
+) -> Path:
+    """Проверить выбранный GGUF: существует, не пустой, начинается с ``GGUF``."""
+    candidates: list[Path] = []
+    if model_path:
+        candidates.append(Path(model_path).expanduser())
+    elif models_dir:
+        candidates.extend(sorted(Path(models_dir).expanduser().glob("*.gguf")))
+
+    if not candidates:
+        raise LLMError("Модель не выбрана: укажите путь к GGUF в настройках")
+    if len(candidates) > 1:
+        names = ", ".join(path.name for path in candidates)
+        raise LLMError(f"В каталоге несколько GGUF ({names}); укажите один путь")
+
+    path = candidates[0]
+    if not path.is_file():
+        raise LLMError(f"Файл модели не найден: {path}")
+    if path.stat().st_size < 1024 * 1024:
+        raise LLMError(f"Файл модели слишком мал и, вероятно, повреждён: {path}")
+    try:
+        with path.open("rb") as stream:
+            magic = stream.read(4)
+    except OSError as error:
+        raise LLMError(f"Не удалось прочитать модель {path}: {error}") from error
+    if magic != b"GGUF":
+        raise LLMError(f"Файл не является GGUF: {path}")
+    return path
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class LlamaCppBackend:
+    """Бэкенд через ``llama-server``: HTTP, JSON-контракт, без native tool calls."""
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        *,
+        server_path: str | Path | None = None,
+        distro_name: str = "",
+        n_ctx: int = DEFAULT_CONTEXT,
+        n_threads: int | None = None,
+        n_gpu_layers: int = 0,
+        log_path: str | Path | None = None,
+        load_timeout: float = DEFAULT_SERVER_TIMEOUT,
+        request_timeout: float = DEFAULT_SERVER_TIMEOUT,
+    ) -> None:
+        self.model_path = Path(model_path)
+        self.server_path = find_llama_server(server_path)
+        self.distro_name = distro_name
+        self.n_ctx = n_ctx
+        self.n_threads = n_threads or max(1, min(8, os.cpu_count() or 4))
+        self.n_gpu_layers = n_gpu_layers
+        self.log_path = Path(log_path) if log_path else None
+        self.load_timeout = load_timeout
+        self.request_timeout = request_timeout
+        self._process: subprocess.Popen[bytes] | None = None
+        self._port: int | None = None
+
+    def reset(self) -> None:
+        """Новый запрос не требует перезапуска сервера."""
+
+    def complete(
+        self,
+        messages: Sequence[Message],
+        tools: Sequence[Mapping[str, Any]],
+    ) -> LLMResponse:
+        """Отправить диалог в llama-server и разобрать JSON-ответ."""
+        self._ensure_server()
+        system_prompt = build_system_prompt(tools, distro_name=self.distro_name)
+        payload = {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                *self._map_messages(messages),
+            ],
+            "temperature": 0,
+            "max_tokens": DEFAULT_MAX_TOKENS,
+            "stream": False,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        content = self._post(payload)
+        return parse_llm_response(content)
+
+    @staticmethod
+    def _map_messages(messages: Sequence[Message]) -> list[dict[str, str]]:
+        mapped: list[dict[str, str]] = []
+        for message in messages:
+            if message.role == "system":
+                continue
+            if message.role == "tool":
+                mapped.append(
+                    {
+                        "role": "user",
+                        "content": f"Результат инструмента:\n{message.content}",
+                    }
+                )
+            else:
+                mapped.append({"role": message.role, "content": message.content})
+        return mapped
+
+    def _ensure_server(self) -> None:
+        if self._process is not None and self._process.poll() is None:
+            return
+        self._port = _free_port()
+        command = [
+            self.server_path,
+            "-m",
+            str(self.model_path),
+            "-c",
+            str(self.n_ctx),
+            "-t",
+            str(self.n_threads),
+            "--port",
+            str(self._port),
+            "--no-webui",
+        ]
+        if self.n_gpu_layers:
+            command.extend(["-ngl", str(self.n_gpu_layers)])
+
+        log_stream: Any = subprocess.DEVNULL
+        if self.log_path is not None:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_stream = self.log_path.open("ab")
+
+        try:
+            self._process = subprocess.Popen(
+                command,
+                stdout=log_stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise LLMError(f"Не удалось запустить llama-server: {error}") from error
+        finally:
+            if log_stream is not subprocess.DEVNULL:
+                log_stream.close()
+
+        deadline = time.monotonic() + self.load_timeout
+        health = f"http://127.0.0.1:{self._port}/health"
+        while time.monotonic() < deadline:
+            if self._process.poll() is not None:
+                raise LLMError(self._server_failure("llama-server завершился при загрузке"))
+            try:
+                with urllib.request.urlopen(health, timeout=2) as response:
+                    if response.status == 200:
+                        return
+            except (urllib.error.URLError, TimeoutError, OSError):
+                pass
+            time.sleep(0.5)
+        self.close()
+        raise LLMError(
+            f"llama-server не запустился за {self.load_timeout:g} с. "
+            "Проверьте модель и свободную память."
+        )
+
+    def _server_failure(self, prefix: str) -> str:
+        if self.log_path is not None and self.log_path.is_file():
+            tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-800:]
+            return f"{prefix}. {tail.strip()}"
+        return prefix
+
+    def _post(self, payload: Mapping[str, Any]) -> str:
+        if self._port is None:
+            raise LLMError("llama-server не запущен")
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self._port}/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", errors="replace")
+            raise LLMError(f"llama-server HTTP {error.code}: {body[:500]}") from error
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            raise LLMError(f"llama-server недоступен: {error}") from error
+
+        try:
+            result = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise LLMError(f"llama-server вернул не JSON: {raw[:500]}") from error
+        choices = result.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise LLMError("llama-server не вернул choices")
+        message = choices[0].get("message") if isinstance(choices[0], Mapping) else None
+        content = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(content, str) or not content.strip():
+            raise LLMError("llama-server вернул пустой ответ")
+        return content
+
+    def close(self) -> None:
+        """Остановить llama-server, если он был запущен этим бэкендом."""
+        process = self._process
+        self._process = None
+        self._port = None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def create_backend(
+    name: str,
+    *,
+    scenarios_path: str | Path | None = None,
+    model_path: str | Path | None = None,
+    models_dir: str | Path | None = None,
+    distro_name: str = "",
+    server_path: str | Path | None = None,
+    n_gpu_layers: int = 0,
+    data_dir: str | Path | None = None,
+) -> LLMBackend:
     """Создать LLM-бэкенд по имени из настроек."""
     if name == "mock":
         return MockBackend(scenarios_path)
-    if name in ("llama_cpp", "ollama"):
+    if name == "llama_cpp":
+        resolved = resolve_model_path(model_path, models_dir)
+        log_path = Path(data_dir).expanduser() / "logs" / "llama-server.log" if data_dir else None
+        return LlamaCppBackend(
+            resolved,
+            server_path=server_path,
+            distro_name=distro_name,
+            n_gpu_layers=n_gpu_layers,
+            log_path=log_path,
+        )
+    if name == "ollama":
         raise BackendNotImplementedError(
-            f"Бэкенд «{name}» ещё не реализован: это этап 5. "
-            "Выберите Mock в настройках."
+            "Бэкенд «ollama» пока не реализован; выберите llama.cpp или Mock."
         )
     raise LLMError(f"Неизвестный LLM-бэкенд: {name}")

@@ -52,7 +52,7 @@ def test_delete_and_move_in_home_require_confirmation(policy: PathPolicy, home: 
     assert delete.requires_confirmation
 
 
-def test_delete_outside_home_is_denied(home: Path, tmp_path: Path) -> None:
+def test_delete_outside_home_requires_confirmation(home: Path, tmp_path: Path) -> None:
     policy = PathPolicy(
         allowed_roots=(home,),
         protected_paths=DEFAULT_PROTECTED_PATHS,
@@ -61,7 +61,7 @@ def test_delete_outside_home_is_denied(home: Path, tmp_path: Path) -> None:
 
     decision = policy.check(outside, Operation.DELETE)
 
-    assert decision.level is RiskLevel.DENY
+    assert decision.level is RiskLevel.CONFIRM
     assert "вне" in decision.reason
 
 
@@ -78,6 +78,24 @@ def test_protected_paths_cannot_be_changed(policy: PathPolicy) -> None:
     assert policy.check("/usr/bin", Operation.MKDIR).level is RiskLevel.DENY
     assert policy.check("/boot", Operation.MOVE).level is RiskLevel.DENY
     assert policy.check("/var/lib/dpkg", Operation.DELETE).level is RiskLevel.DENY
+
+
+def test_etc_regular_config_requires_confirmation(policy: PathPolicy) -> None:
+    assert policy.check("/etc/hostname", Operation.WRITE).level is RiskLevel.CONFIRM
+    assert policy.check("/etc/hostname", Operation.MKDIR).level is RiskLevel.CONFIRM
+    assert policy.check("/etc/sudoers", Operation.WRITE).level is RiskLevel.DENY
+    assert policy.check("/etc/shadow", Operation.WRITE).level is RiskLevel.DENY
+    assert policy.check("/etc/fstab", Operation.WRITE).level is RiskLevel.DENY
+
+
+def test_write_outside_allowed_requires_confirmation(home: Path, tmp_path: Path) -> None:
+    policy = PathPolicy(
+        allowed_roots=(home,),
+        protected_paths=DEFAULT_PROTECTED_PATHS,
+    )
+    decision = policy.check(tmp_path / "outside.conf", Operation.WRITE)
+
+    assert decision.level is RiskLevel.CONFIRM
 
 
 def test_recursive_protected_operations_are_denied(policy: PathPolicy) -> None:
@@ -113,11 +131,11 @@ def test_parent_traversal_does_not_bypass_policy(home: Path) -> None:
 
     decision = policy.check(escaped, Operation.DELETE)
 
-    assert decision.level is RiskLevel.DENY
+    assert decision.level is RiskLevel.CONFIRM
     assert not policy.is_within_allowed(escaped)
 
 
-def test_symlink_escape_is_denied(home: Path, tmp_path: Path) -> None:
+def test_symlink_outside_home_requires_confirmation(home: Path, tmp_path: Path) -> None:
     policy = PathPolicy(
         allowed_roots=(home,),
         protected_paths=DEFAULT_PROTECTED_PATHS,
@@ -129,8 +147,22 @@ def test_symlink_escape_is_denied(home: Path, tmp_path: Path) -> None:
 
     decision = policy.check(link, Operation.DELETE)
 
-    assert decision.level is RiskLevel.DENY
+    assert decision.level is RiskLevel.CONFIRM
     assert decision.path == outside.resolve()
+
+
+def test_symlink_to_protected_path_is_denied(home: Path) -> None:
+    policy = PathPolicy(
+        allowed_roots=(home,),
+        protected_paths=DEFAULT_PROTECTED_PATHS,
+    )
+    link = home / "etc-link"
+    link.symlink_to("/etc", target_is_directory=True)
+
+    decision = policy.check(link, Operation.DELETE)
+
+    assert decision.level is RiskLevel.DENY
+    assert decision.path == Path("/etc")
 
 
 def test_unicode_spaces_and_dashes_are_literal(policy: PathPolicy, home: Path) -> None:

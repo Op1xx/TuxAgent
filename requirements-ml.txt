@@ -1,7 +1,9 @@
 # Только для ПК с RTX 2070 (Turing, sm_75). На ноутбук не ставить.
-# torch устанавливать CUDA-сборкой с официального index-url PyTorch;
-# версия должна совпадать с пином ниже.
-torch==2.14.1
+# torch ставить CUDA-сборкой с официального index-url PyTorch.
+# 2.11.0+cu128 проверен: CUDA работает, sm_75 есть в arch list.
+# Пины transformers/peft/trl для Qwen3.5 уточнить на training spike: Unsloth требует transformers v5.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0
 
 # transformers 4.x: bitsandbytes 0.50.2 тестируется с transformers<5.
 transformers==4.57.6

@@ -13,9 +13,12 @@ from llm import (
     LLMError,
     Message,
     MockBackend,
+    build_system_prompt,
     create_backend,
     load_script,
+    parse_llm_response,
     parse_script,
+    resolve_model_path,
 )
 
 SCENARIO_PAYLOAD = {
@@ -143,9 +146,82 @@ def test_create_backend_selects_implementations(tmp_path: Path) -> None:
     backend = create_backend("mock", scenarios_path=_write(tmp_path, SCENARIO_PAYLOAD))
 
     assert isinstance(backend, MockBackend)
-    with pytest.raises(BackendNotImplementedError, match="этап 5"):
+    with pytest.raises(LLMError, match="Модель не выбрана"):
         create_backend("llama_cpp")
-    with pytest.raises(BackendNotImplementedError, match="этап 5"):
+    with pytest.raises(BackendNotImplementedError, match="ollama"):
         create_backend("ollama")
     with pytest.raises(LLMError, match="Неизвестный"):
         create_backend("gpt")
+
+
+def test_parse_llm_response_reads_contract_and_strips_fence() -> None:
+    response = parse_llm_response(
+        '```json\n{"intent":"call","tool_calls":[{"tool":"mkdir",'
+        '"args":{"path":"~/x"}}],"reply":"Создаю."}\n```'
+    )
+
+    assert response.content == "Создаю."
+    assert response.tool_calls[0].name == "mkdir"
+    assert response.tool_calls[0].arguments == {"path": "~/x"}
+    assert "mkdir" in response.raw
+
+
+def test_parse_llm_response_rejects_multiple_calls() -> None:
+    text = (
+        '{"intent":"call","tool_calls":['
+        '{"tool":"mkdir","args":{"path":"~/a"}},'
+        '{"tool":"mkdir","args":{"path":"~/b"}}],"reply":"x"}'
+    )
+    with pytest.raises(LLMError, match="только один"):
+        parse_llm_response(text)
+
+
+def test_parse_llm_response_rejects_call_without_tools() -> None:
+    with pytest.raises(LLMError, match="intent=call без tool_calls"):
+        parse_llm_response('{"intent":"call","tool_calls":[],"reply":"x"}')
+
+    with pytest.raises(LLMError, match="не должен содержать"):
+        parse_llm_response(
+            '{"intent":"clarify","tool_calls":[{"tool":"mkdir","args":{}}],"reply":"x"}'
+        )
+
+
+def test_build_system_prompt_lists_tools_and_rules() -> None:
+    tools = [
+        {
+            "name": "find_files",
+            "description": "Найти файлы.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        }
+    ]
+
+    prompt = build_system_prompt(tools, distro_name="Arch Linux (pacman)")
+
+    assert "Arch Linux (pacman)" in prompt
+    assert "- find_files(path: string)" in prompt
+    assert "Ровно один tool call" in prompt
+    assert "find_files и не спрашивай" in prompt
+
+
+def test_resolve_model_path_validates_gguf(tmp_path: Path) -> None:
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF" + b"\0" * (1024 * 1024))
+
+    assert resolve_model_path(model) == model
+
+    with pytest.raises(LLMError, match="Модель не выбрана"):
+        resolve_model_path(None)
+
+    broken = tmp_path / "broken.gguf"
+    broken.write_bytes(b"not-a-model")
+    with pytest.raises(LLMError, match="слишком мал"):
+        resolve_model_path(broken)
+
+    fake = tmp_path / "fake.gguf"
+    fake.write_bytes(b"NOPE" + b"\0" * (1024 * 1024))
+    with pytest.raises(LLMError, match="не является GGUF"):
+        resolve_model_path(fake)

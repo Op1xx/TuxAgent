@@ -27,6 +27,26 @@ DEFAULT_PROTECTED_PATHS: tuple[Path, ...] = (
     Path("/var/lib"),
 )
 
+# Эти файлы нельзя менять даже с подтверждением: ошибка легко оставляет
+# систему без доступа или без загрузки.
+DEFAULT_WRITE_DENY_PATHS: tuple[Path, ...] = (
+    Path("/etc/sudoers"),
+    Path("/etc/sudoers.d"),
+    Path("/etc/shadow"),
+    Path("/etc/shadow-"),
+    Path("/etc/gshadow"),
+    Path("/etc/gshadow-"),
+    Path("/etc/passwd"),
+    Path("/etc/passwd-"),
+    Path("/etc/group"),
+    Path("/etc/group-"),
+    Path("/etc/fstab"),
+    Path("/etc/crypttab"),
+    Path("/etc/default/grub"),
+    Path("/etc/grub.d"),
+    Path("/etc/pam.d"),
+)
+
 
 class RiskLevel(StrEnum):
     """Итог классификатора риска."""
@@ -92,11 +112,14 @@ class PathPolicy:
         self,
         allowed_roots: tuple[Path, ...] | None = None,
         protected_paths: tuple[Path, ...] | None = None,
+        write_deny_paths: tuple[Path, ...] | None = None,
     ) -> None:
         roots = allowed_roots or (Path.home(), Path("/tmp"))
         protected = protected_paths or DEFAULT_PROTECTED_PATHS
+        deny_write = write_deny_paths or DEFAULT_WRITE_DENY_PATHS
         self.allowed_roots = tuple(self._normalize(root) for root in roots)
         self.protected_paths = tuple(self._normalize(root) for root in protected)
+        self.write_deny_paths = tuple(self._normalize(path) for path in deny_write)
 
     @staticmethod
     def _normalize(path: Path | str) -> Path:
@@ -134,6 +157,11 @@ class PathPolicy:
             if root != Path("/") and _is_under(resolved, root):
                 return True
         return False
+
+    def is_write_denied(self, path: str | Path) -> bool:
+        """Файл входит в список самых опасных конфигов, которые не правим."""
+        resolved = self.resolve(path)
+        return any(_is_under(resolved, denied) for denied in self.write_deny_paths)
 
     def is_allowed_root(self, path: str | Path) -> bool:
         """Совпадает ли путь с корнем, который нельзя удалить или переместить."""
@@ -178,7 +206,23 @@ class PathPolicy:
             )
 
         if operation in (Operation.MKDIR, Operation.WRITE):
+            if self.is_write_denied(resolved):
+                return RiskDecision(
+                    RiskLevel.DENY,
+                    f"Изменение защищённого файла {resolved} запрещено",
+                    resolved,
+                    operation,
+                    recursive,
+                )
             if protected:
+                if _is_under(resolved, Path("/etc")):
+                    return RiskDecision(
+                        RiskLevel.CONFIRM,
+                        f"Изменение системного конфига {resolved}",
+                        resolved,
+                        operation,
+                        recursive,
+                    )
                 return RiskDecision(
                     RiskLevel.DENY,
                     f"Изменение защищённого пути {resolved} запрещено",
@@ -221,8 +265,8 @@ class PathPolicy:
                 )
             if not within_allowed:
                 return RiskDecision(
-                    RiskLevel.DENY,
-                    f"Удаление и перемещение вне ~ и /tmp запрещены: {resolved}",
+                    RiskLevel.CONFIRM,
+                    f"Удаление или перемещение вне ~ и /tmp затронет {resolved}",
                     resolved,
                     operation,
                     recursive,

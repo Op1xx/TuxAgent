@@ -46,8 +46,10 @@ def build_agent(settings: AppSettings) -> Agent:
     """
     manager = None
     warning: str | None = None
+    distro_name = "Linux"
     try:
         detected = detect_distro()
+        distro_name = detected.display_name
         resolution = resolve_distro(
             detected,
             settings.distro_mode,
@@ -67,10 +69,19 @@ def build_agent(settings: AppSettings) -> Agent:
     except PackageManagerError as error:
         logger.warning("Пакетный менеджер недоступен: %s", error)
 
+    if manager is not None:
+        distro_name = f"{distro_name} ({manager.name})"
+
     policy = PathPolicy()
     audit = AuditLogger(settings.data_dir)
     registry = ToolRegistry(default_tools(policy=policy, manager=manager, audit=audit))
-    backend = create_backend(settings.llm_backend)
+    backend = create_backend(
+        settings.llm_backend,
+        model_path=settings.model_path,
+        models_dir=settings.models_dir,
+        distro_name=distro_name,
+        data_dir=settings.data_dir,
+    )
     return Agent(backend, registry, package_ops_allowed=warning is None)
 
 
@@ -172,6 +183,10 @@ class MainWindow(QWidget):
             # Фаза не успела завершиться: не даём Qt уничтожить работающий поток.
             task.terminate()
             task.wait(1000)
+        if agent is not None:
+            close = getattr(agent.backend, "close", None)
+            if callable(close):
+                close()
         super().closeEvent(event)
 
     def set_status(self, state: str, text: str) -> None:

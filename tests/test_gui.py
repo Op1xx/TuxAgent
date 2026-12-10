@@ -137,6 +137,7 @@ def test_confirm_dialog(qtbot, qapp: QApplication, settings: AppSettings) -> Non
     assert "Нет" in dialog.reversibilityLabel.text()
     assert "необратимо" in dialog.riskLabel.text()
     assert dialog.previewLabel.isVisibleTo(dialog)
+    assert not dialog.diffView.isVisibleTo(dialog)
 
     dialog.executeBtn.click()
     assert dialog.result() == QDialog.DialogCode.Accepted
@@ -145,6 +146,23 @@ def test_confirm_dialog(qtbot, qapp: QApplication, settings: AppSettings) -> Non
     qtbot.addWidget(dialog2)
     dialog2.cancelBtn.click()
     assert dialog2.result() == QDialog.DialogCode.Rejected
+
+
+def test_confirm_dialog_shows_diff(qtbot, qapp: QApplication, settings: AppSettings) -> None:
+    apply_stylesheet(qapp, settings)
+    plan = SimpleNamespace(
+        summary="Изменить /etc/hostname",
+        reversible=True,
+        decision=RiskDecision(RiskLevel.CONFIRM, "Изменение системного конфига"),
+        preview="--- /etc/hostname\n+++ /etc/hostname\n@@ -1 +1 @@\n-old\n+new",
+    )
+    dialog = ConfirmDialog.for_plan(plan)
+    qtbot.addWidget(dialog)
+
+    assert dialog.diffView.isVisibleTo(dialog)
+    assert not dialog.previewLabel.isVisibleTo(dialog)
+    assert "-old" in dialog.diffView.toPlainText()
+    assert "+new" in dialog.diffView.toPlainText()
 
 
 def test_confirm_dialog_ask_skips_safe_and_denied_plans(
