@@ -109,6 +109,8 @@ class MainWindow(QWidget):
         super().__init__(parent)
         self._settings = settings or load_settings()
         uic.loadUi(str(UI_DIR / "main_window.ui"), self)
+        # Своя шапка topbar вместо системного заголовка: иначе два «×».
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self._store = ChatStore(self._settings.data_dir)
         self._chats = self._store.load()
         self._active_chat_id: str | None = None
@@ -127,6 +129,7 @@ class MainWindow(QWidget):
         self.followupSend.clicked.connect(lambda: self._submit(self.followupInput))
         self.promptInput.installEventFilter(self)
         self.followupInput.installEventFilter(self)
+        self.topbar.installEventFilter(self)
         self.btnMin.clicked.connect(self.showMinimized)
         self.btnMax.clicked.connect(self._toggle_maximized)
         self.btnClose.clicked.connect(self.close)
@@ -630,6 +633,17 @@ class MainWindow(QWidget):
                     if enter and not shift:
                         self._submit(watched)
                         return True
+        elif (
+            watched is self.topbar
+            and event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            # Таскаем окно за шапку. Метки внутри topbar прокидывают событие сюда.
+            handle = self.windowHandle()
+            if handle is not None:
+                handle.startSystemMove()
+                return True
         elif event.type() == QEvent.Type.MouseButtonPress:
             mouse_event = event
             frame = self._chat_frame_for(watched)

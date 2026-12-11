@@ -98,6 +98,7 @@ def test_main_window_smoke(qtbot, qapp: QApplication, settings: AppSettings) -> 
     window.show()
 
     assert window.minimumWidth() == 760
+    assert window.windowFlags() & Qt.WindowType.FramelessWindowHint
 
     assert window.isVisible()
     assert window.stack.currentIndex() == 0

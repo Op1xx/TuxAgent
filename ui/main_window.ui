@@ -1215,7 +1215,7 @@
              <string>Новый чат</string>
             </property>
             <property name="text">
-             <string>＋</string>
+             <string>+</string>
             </property>
             <property name="iconBtn" stdset="0">
              <bool>true</bool>
