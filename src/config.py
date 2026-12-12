@@ -63,6 +63,7 @@ class AppSettings:
     data_dir: str = field(default_factory=lambda: str(default_data_dir()))
     models_dir: str = field(default_factory=lambda: str(default_models_dir()))
     theme: str = "dark"
+    warmup: bool = False
 
 
 def _store(ini_path: Path | None = None) -> QSettings:
@@ -80,6 +81,13 @@ def _text(store: QSettings, key: str, default: str) -> str:
     return str(store.value(key, default))
 
 
+def _flag(store: QSettings, key: str, default: bool) -> bool:
+    value = store.value(key, default)
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def load_settings(ini_path: Path | None = None) -> AppSettings:
     """Прочитать настройки; при отсутствии файла вернуть значения по умолчанию."""
     defaults = AppSettings()
@@ -92,6 +100,7 @@ def load_settings(ini_path: Path | None = None) -> AppSettings:
         data_dir=_text(store, "paths/data", defaults.data_dir),
         models_dir=_text(store, "paths/models", defaults.models_dir),
         theme=_choice(store, "ui/theme", defaults.theme, THEMES),
+        warmup=_flag(store, "llm/warmup", defaults.warmup),
     )
     store.sync()
     return settings
@@ -107,6 +116,7 @@ def save_settings(settings: AppSettings, ini_path: Path | None = None) -> None:
     store.setValue("paths/data", settings.data_dir)
     store.setValue("paths/models", settings.models_dir)
     store.setValue("ui/theme", settings.theme)
+    store.setValue("llm/warmup", settings.warmup)
     store.sync()
 
 

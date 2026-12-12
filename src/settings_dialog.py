@@ -61,6 +61,7 @@ class SettingsDialog(QDialog):
         self.modelPath.setText(self._settings.model_path)
         self.dataDir.setText(self._settings.data_dir)
         self.modelsDir.setText(self._settings.models_dir)
+        self.warmupCheck.setChecked(self._settings.warmup)
         self._sync_enabled()
 
     @staticmethod
@@ -156,4 +157,5 @@ class SettingsDialog(QDialog):
             data_dir=self.dataDir.text().strip() or self._settings.data_dir,
             models_dir=self.modelsDir.text().strip() or str(default_models_dir()),
             theme=self.themeCombo.currentData(),
+            warmup=self.warmupCheck.isChecked(),
         )

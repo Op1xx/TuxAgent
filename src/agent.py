@@ -203,6 +203,7 @@ class Agent:
         self._report = AgentReport(request="")
         self._pending: ToolPlan | None = None
         self._pending_index: int | None = None
+        self._queue: list[ToolCall] = []
         self._repairs = 0
         self._started = False
         self._finished = False
@@ -260,28 +261,27 @@ class Agent:
                 self._report.answer = "Запрос отменён."
                 return self._finish()
 
-            self._events.append(AgentEvent("status", text="Думаю…", state="thinking"))
-            try:
-                response = self.backend.complete(self._messages, self.registry.schemas())
-            except LLMError as error:
-                self._report.problems.append(f"Ошибка модели: {error}")
-                return self._finish()
-
-            if not response.tool_calls:
-                self._report.answer = response.content.strip() or "Готово."
-                return self._finish()
-
-            for call in response.tool_calls:
-                if self._cancelled:
-                    self._report.cancelled = True
-                    self._report.answer = "Запрос отменён."
+            if not self._queue:
+                self._events.append(AgentEvent("status", text="Думаю…", state="thinking"))
+                try:
+                    response = self.backend.complete(self._messages, self.registry.schemas())
+                except LLMError as error:
+                    self._report.problems.append(f"Ошибка модели: {error}")
                     return self._finish()
-                self._messages.append(Message("assistant", _render_call(call)))
-                control = self._handle_call(call)
-                if control == "pause":
-                    return self._turn(pending=self._pending)
-                if control == "finished":
+
+                if not response.tool_calls:
+                    self._report.answer = response.content.strip() or "Готово."
                     return self._finish()
+
+                self._queue = list(response.tool_calls)
+
+            call = self._queue.pop(0)
+            self._messages.append(Message("assistant", _render_call(call)))
+            control = self._handle_call(call)
+            if control == "pause":
+                return self._turn(pending=self._pending)
+            if control == "finished":
+                return self._finish()
 
     def _handle_call(self, call: ToolCall) -> str:
         if len(self._report.records) >= self.max_steps:

@@ -386,6 +386,13 @@
               </item>
              </layout>
             </item>
+            <item row="2" column="0" colspan="2">
+             <widget class="QCheckBox" name="warmupCheck">
+              <property name="text">
+               <string>Прогреть модель при запуске: первый запрос быстрее, но память занята сразу</string>
+              </property>
+             </widget>
+            </item>
            </layout>
           </item>
          </layout>

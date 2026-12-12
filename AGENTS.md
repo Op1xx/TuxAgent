@@ -34,6 +34,7 @@ python3.11 -m venv .venv
 .venv/bin/python main.py
 .venv/bin/tuxagent                              # entry point app:main
 .venv/bin/python src/__main__.py
+PYTHONPATH=src .venv/bin/python bench.py --threads 4   # замер модели, см. docs/benchmark.md
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
 .venv/bin/pytest tests/test_distro.py::test_detect_astra -q   # один тест
 .venv/bin/ruff check .
@@ -54,6 +55,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
 
 ```text
 main.py                  # тонкий лаунчер
+bench.py                 # замер модели: tok/s, TTFT, RSS
 src/
   __main__.py            # python src/__main__.py
   app.py                 # QApplication, загрузка .ui/.qss

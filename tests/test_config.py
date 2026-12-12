@@ -27,6 +27,7 @@ def test_roundtrip(tmp_path: Path) -> None:
         data_dir=str(tmp_path / "data"),
         models_dir=str(tmp_path / "models"),
         theme="dark",
+        warmup=True,
     )
 
     save_settings(original, path)

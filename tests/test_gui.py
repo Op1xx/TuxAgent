@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +18,7 @@ from app import apply_stylesheet, create_application
 from config import AppSettings
 from confirm_dialog import ConfirmDialog
 from distro import DistroFamily, DistroInfo
-from llm import MockBackend, MockScenario, MockScript, MockStep
+from llm import LLMBackend, MockBackend, MockScenario, MockScript, MockStep
 from main_window import MainWindow, TaskItem, build_agent
 from safety import PathPolicy, RiskDecision, RiskLevel
 from settings_dialog import SettingsDialog
@@ -40,7 +42,7 @@ def agent_factory(
 ):
     """Собрать фабрику агента со сценарием вместо реальной модели."""
 
-    def factory(_settings: AppSettings) -> Agent:
+    def factory(_settings: AppSettings, backend: LLMBackend | None = None) -> Agent:
         script = MockScript(
             (
                 MockScenario(
@@ -52,7 +54,7 @@ def agent_factory(
             fallback="Готово.",
         )
         registry = ToolRegistry([tool] if tool is not None else [])
-        return Agent(MockBackend(script=script), registry)
+        return Agent(backend or MockBackend(script=script), registry)
 
     return factory
 
@@ -63,6 +65,68 @@ def wait_for_agent(qtbot, window: MainWindow) -> None:
         lambda: window.statusText.property("state") in {"done", "error"},
         timeout=5000,
     )
+
+
+def test_window_warms_up_model_when_enabled(qtbot, settings: AppSettings) -> None:
+    class WarmupBackend(MockBackend):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.warmed = False
+
+        def warmup(self, tools) -> None:
+            self.started.set()
+            self.release.wait(5)
+            self.warmed = True
+
+    backend = WarmupBackend(
+        script=MockScript((MockScenario("gui", (re.compile(".*"),), ()),), fallback="Готово.")
+    )
+    window = MainWindow(
+        replace(settings, warmup=True),
+        agent_factory=lambda _settings, _backend=None: Agent(backend, ToolRegistry([])),
+    )
+    qtbot.addWidget(window)
+
+    qtbot.waitUntil(backend.started.is_set, timeout=3000)
+    assert window.statusText.text() == "Загружаю модель…"
+    assert window.statusText.property("state") == "thinking"
+
+    backend.release.set()
+    qtbot.waitUntil(lambda: backend.warmed, timeout=3000)
+    qtbot.waitUntil(lambda: window.statusText.property("state") == "idle", timeout=3000)
+
+
+def test_window_keeps_one_backend_for_all_requests(
+    qtbot, settings: AppSettings
+) -> None:
+    passed: list[LLMBackend | None] = []
+
+    def factory(_settings: AppSettings, backend: LLMBackend | None = None) -> Agent:
+        passed.append(backend)
+        script = MockScript(
+            (MockScenario("gui", (re.compile(".*"),), (MockStep(reply="Готово."),)),),
+            fallback="Готово.",
+        )
+        return Agent(backend or MockBackend(script=script), ToolRegistry([]))
+
+    window = MainWindow(settings, agent_factory=factory)
+    qtbot.addWidget(window)
+    window.show()
+
+    window.promptInput.setPlainText("первый запрос")
+    window._submit(window.promptInput)
+    wait_for_agent(qtbot, window)
+    first = window._backend
+
+    window.promptInput.setPlainText("второй запрос")
+    window._submit(window.promptInput)
+    wait_for_agent(qtbot, window)
+
+    assert first is not None
+    assert passed[0] is None
+    assert passed[1] is first
 
 
 def test_application_and_stylesheet(qapp: QApplication, settings: AppSettings) -> None:

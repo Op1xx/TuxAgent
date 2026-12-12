@@ -18,7 +18,7 @@ from chat_store import ChatMessage, ChatSession, ChatStore, format_chat_time, ut
 from config import UI_DIR, AppSettings, ensure_runtime_dirs, load_settings, save_settings
 from confirm_dialog import ConfirmDialog
 from distro import DistroDetectionError, detect_distro, resolve_distro
-from llm import LLMError, create_backend
+from llm import LLMBackend, LLMError, create_backend
 from package_managers import PackageManagerError, create_package_manager_for_settings
 from safety import PathPolicy
 from settings_dialog import SettingsDialog
@@ -36,7 +36,7 @@ PANEL_BREAKPOINT = 1080
 AUTO_CHAT_NAME_LIMIT = 40
 
 
-def build_agent(settings: AppSettings) -> Agent:
+def build_agent(settings: AppSettings, backend: LLMBackend | None = None) -> Agent:
     """Собрать агента под текущие настройки.
 
     Пакетный менеджер может отсутствовать: тогда агент работает с файловыми
@@ -75,7 +75,7 @@ def build_agent(settings: AppSettings) -> Agent:
     policy = PathPolicy()
     audit = AuditLogger(settings.data_dir)
     registry = ToolRegistry(default_tools(policy=policy, manager=manager, audit=audit))
-    backend = create_backend(
+    backend = backend or create_backend(
         settings.llm_backend,
         model_path=settings.model_path,
         models_dir=settings.models_dir,
@@ -104,7 +104,7 @@ class MainWindow(QWidget):
         settings: AppSettings | None = None,
         parent: QWidget | None = None,
         *,
-        agent_factory: Callable[[AppSettings], Agent] | None = None,
+        agent_factory: Callable[..., Agent] | None = None,
     ) -> None:
         super().__init__(parent)
         self._settings = settings or load_settings()
@@ -118,11 +118,15 @@ class MainWindow(QWidget):
         self._task_widgets: list[QFrame] = []
         self._agent_factory = agent_factory or build_agent
         self._agent: Agent | None = None
+        self._backend: LLMBackend | None = None
+        self._backend_key: tuple[str, str, str] | None = None
+        self._warmup: AgentTask | None = None
         self._task: AgentTask | None = None
         self._connect_signals()
         self._update_panel_buttons()
         self.set_status("idle", "Ожидание запроса")
         self._restore_chats()
+        QTimer.singleShot(0, self._warm_up)
 
     def _connect_signals(self) -> None:
         self.promptSend.clicked.connect(lambda: self._submit(self.promptInput))
@@ -186,11 +190,64 @@ class MainWindow(QWidget):
             # Фаза не успела завершиться: не даём Qt уничтожить работающий поток.
             task.terminate()
             task.wait(1000)
-        if agent is not None:
-            close = getattr(agent.backend, "close", None)
-            if callable(close):
-                close()
+        warmup = self._warmup
+        if warmup is not None and warmup.isRunning() and not warmup.wait(3000):
+            warmup.terminate()
+            warmup.wait(1000)
+        self._close_backend()
         super().closeEvent(event)
+
+    def _backend_signature(self) -> tuple[str, str, str]:
+        """Параметры, при смене которых llama-server нужно перезапустить."""
+        return (self._settings.llm_backend, self._settings.model_path, self._settings.models_dir)
+
+    def _prepare_backend(self) -> None:
+        """Закрыть старый бэкенд, если сменились бэкенд или модель."""
+        if self._backend_signature() != self._backend_key:
+            self._close_backend()
+
+    def _warm_up(self) -> None:
+        """Загрузить модель и прогреть кэш промпта в фоне, если включено."""
+        if not self._settings.warmup:
+            return
+        self._prepare_backend()
+        try:
+            agent = self._agent_factory(self._settings, self._backend)
+        except (LLMError, PackageManagerError) as error:
+            logger.warning("Прогрев модели недоступен: %s", error)
+            return
+        self._backend = agent.backend
+        self._backend_key = self._backend_signature()
+        warmup = getattr(agent.backend, "warmup", None)
+        if not callable(warmup):
+            return
+        self._warmup = AgentTask(lambda: warmup(agent.registry.schemas()), self)
+        self._warmup.finished_turn.connect(self._on_warmup_done)
+        self._warmup.failed.connect(self._on_warmup_failed)
+        self.set_status("thinking", "Загружаю модель…")
+        self._warmup.start()
+
+    def _on_warmup_done(self, _result: object) -> None:
+        logger.info("Модель прогрета")
+        if not self._request_running():
+            self.set_status("idle", "Ожидание запроса")
+
+    def _on_warmup_failed(self, message: str) -> None:
+        logger.warning("Прогрев модели не удался: %s", message)
+        if not self._request_running():
+            self.set_status("error", "Модель не прогрелась")
+
+    def _request_running(self) -> bool:
+        return self._task is not None and self._task.isRunning()
+
+    def _close_backend(self) -> None:
+        """Остановить llama-server, если он поднят этим окном."""
+        backend = self._backend
+        self._backend = None
+        self._backend_key = None
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
 
     def set_status(self, state: str, text: str) -> None:
         """Обновить статус: idle, thinking, running, waiting, error, done."""
@@ -461,13 +518,16 @@ class MainWindow(QWidget):
 
     def _start_agent(self, chat_id: str, request: str) -> None:
         """Собрать агента и запустить первую фазу запроса."""
+        self._prepare_backend()
         try:
-            agent = self._agent_factory(self._settings)
+            agent = self._agent_factory(self._settings, self._backend)
         except (LLMError, PackageManagerError) as error:
             self._append_agent_message(chat_id, "info", f"Агент недоступен: {error}")
             self.set_status("error", "Агент недоступен")
             self._save_chats()
             return
+        self._backend = agent.backend
+        self._backend_key = self._backend_signature()
         self._agent = agent
         self._set_busy(True)
         self.set_status("thinking", "Думаю…")

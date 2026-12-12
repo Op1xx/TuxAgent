@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from agent import Agent, AgentError, AgentTurn
-from llm import Message, MockBackend, MockScenario, MockScript, MockStep
+from llm import LLMResponse, Message, MockBackend, MockScenario, MockScript, MockStep, ToolCall
 from package_managers import Command, CommandResult
 from safety import PathPolicy, RiskDecision, RiskLevel
 from tools import (
@@ -133,6 +133,53 @@ def test_agent_pauses_for_confirmation_and_resumes() -> None:
     assert tool.calls == ["y"]
     assert second.report is not None
     assert second.report.records[0].ok
+
+
+class MultiCallBackend:
+    """Бэкенд, возвращающий несколько tool calls в одном ответе."""
+
+    def __init__(self, calls: tuple[ToolCall, ...]) -> None:
+        self.calls = calls
+        self.requests = 0
+
+    def reset(self) -> None:
+        self.requests = 0
+
+    def complete(self, messages: list[Message], tools: list[Any]) -> LLMResponse:
+        self.requests += 1
+        if self.requests == 1:
+            return LLMResponse(tool_calls=self.calls)
+        return LLMResponse("Готово.")
+
+
+def test_agent_keeps_second_call_after_confirmation() -> None:
+    class ConfirmTool(RecordingTool):
+        name = "confirm"
+
+    class SafeTool(RecordingTool):
+        name = "record"
+
+    confirm_tool = ConfirmTool(PathPolicy(), safe=False)
+    safe_tool = SafeTool(PathPolicy())
+    calls = (
+        ToolCall("confirm", {"value": "a"}),
+        ToolCall("record", {"value": "b"}),
+    )
+    backend = MultiCallBackend(calls)
+    agent = Agent(backend, ToolRegistry([confirm_tool, safe_tool]))
+
+    first = agent.start("сделай a и b")
+    assert first.pending is not None
+    assert confirm_tool.calls == []
+    assert safe_tool.calls == []
+
+    second = agent.resume(True)
+    assert second.done
+    assert confirm_tool.calls == ["a"]
+    assert safe_tool.calls == ["b"]
+    assert second.report is not None
+    assert [record.tool for record in second.report.records] == ["confirm", "record"]
+    assert backend.requests == 2
 
 
 def test_agent_cancels_confirmation() -> None:

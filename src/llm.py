@@ -444,7 +444,13 @@ def build_system_prompt(
         "  не спрашивай дистрибутив.\n"
         "- Shell-команд у тебя нет: только перечисленные инструменты.\n"
         "Инструменты:\n"
-        f"{specs}"
+        f"{specs}\n"
+        "Примеры:\n"
+        "Запрос: «Проверь, установлен ли curl»\n"
+        'Ответ: {"intent":"call","tool_calls":[{"tool":"package_is_installed",'
+        '"args":{"package":"curl"}}],"reply":"Проверю пакет curl."}\n'
+        "Запрос: «Убери мусор»\n"
+        'Ответ: {"intent":"clarify","tool_calls":[],"reply":"Уточните папку и критерий."}'
     )
 
 
@@ -563,6 +569,25 @@ class LlamaCppBackend:
         }
         content = self._post(payload)
         return parse_llm_response(content)
+    def warmup(self, tools: Sequence[Mapping[str, Any]]) -> None:
+        """Загрузить модель и прогреть кэш промпта до первого запроса."""
+        self._ensure_server()
+        self._post(
+            {
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": build_system_prompt(tools, distro_name=self.distro_name),
+                    },
+                    {"role": "user", "content": "ping"},
+                ],
+                "temperature": 0,
+                "max_tokens": 1,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            expect_content=False,
+        )
 
     @staticmethod
     def _map_messages(messages: Sequence[Message]) -> list[dict[str, str]]:
@@ -642,7 +667,7 @@ class LlamaCppBackend:
             return f"{prefix}. {tail.strip()}"
         return prefix
 
-    def _post(self, payload: Mapping[str, Any]) -> str:
+    def _post(self, payload: Mapping[str, Any], *, expect_content: bool = True) -> str:
         if self._port is None:
             raise LLMError("llama-server не запущен")
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -664,6 +689,8 @@ class LlamaCppBackend:
             result = json.loads(raw)
         except json.JSONDecodeError as error:
             raise LLMError(f"llama-server вернул не JSON: {raw[:500]}") from error
+        if not expect_content:
+            return ""
         choices = result.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMError("llama-server не вернул choices")
