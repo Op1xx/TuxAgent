@@ -70,6 +70,7 @@ src/
   agent_worker.py        # AgentTask(QThread): одна фаза цикла в фоне
   llm.py                 # LLMBackend: mock, llama.cpp, Ollama
   distro.py              # определение дистрибутива
+  hardware.py            # RAM/VRAM и оценка памяти модели (калькулятор)
   package_managers.py    # apt, dnf, pacman, zypper, ALT
   tools.py               # Tool, ToolPlan, файловые и пакетные инструменты
   safety.py              # PathPolicy, RiskLevel, проверка путей

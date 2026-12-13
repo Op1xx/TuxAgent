@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
@@ -27,6 +28,26 @@ logger = logging.getLogger(__name__)
 DEFAULT_MAX_STEPS = 8
 DEFAULT_MAX_REPAIRS = 2
 DEFAULT_TOOL_TIMEOUT = 60.0
+
+# Хвост истории чата, который уходит в модель: длиннее — растёт префилл на CPU.
+HISTORY_MESSAGES = 8
+HISTORY_CHARS = 500
+
+# Результат инструмента уходит в модель: list_dir/find_files/read_file могут
+# вернуть килобайты, а контекст модели — 4096 токенов.
+TOOL_RESULT_CHARS = 1000
+# Содержимое файла показываем в чате как есть: 4B пересказывает его с ошибками.
+READ_OUTPUT_CHARS = 4000
+
+
+def _history_messages(history: Sequence[tuple[str, str]]) -> list[Message]:
+    """Прошлые реплики чата: только user/assistant, хвост и длина ограничены."""
+    messages: list[Message] = []
+    for role, text in list(history)[-HISTORY_MESSAGES:]:
+        clean = str(text).strip()
+        if role in ("user", "assistant") and clean:
+            messages.append(Message(role, clean[:HISTORY_CHARS]))
+    return messages
 
 # Изменяющие пакетные операции: при ручном профиле дистрибутива, который не
 # совпадает с системой, их выполнять нельзя (см. AGENTS.md).
@@ -104,8 +125,6 @@ class AgentReport:
             lines.extend(f"• {problem}" for problem in self.problems)
         if self.cancelled:
             lines.append("Запрос отменён пользователем.")
-        if not lines:
-            lines.append("Действий не было: модель ответила без вызова инструментов.")
         return "\n".join(lines)
 
 
@@ -165,7 +184,7 @@ def _render_call(call: ToolCall) -> str:
 
 
 def _result_message(call: ToolCall, result: ToolResult) -> str:
-    return json.dumps(
+    text = json.dumps(
         {
             "tool": call.name,
             "ok": result.ok,
@@ -175,6 +194,9 @@ def _result_message(call: ToolCall, result: ToolResult) -> str:
         ensure_ascii=False,
         default=str,
     )
+    if len(text) > TOOL_RESULT_CHARS:
+        text = f"{text[:TOOL_RESULT_CHARS]}… (обрезано, всего {len(text)} символов)"
+    return text
 
 
 class Agent:
@@ -218,8 +240,16 @@ class Agent:
         """Попросить цикл остановиться перед следующим шагом."""
         self._cancelled = True
 
-    def start(self, request: str) -> AgentTurn:
-        """Начать запрос и выполнить шаги до подтверждения или итога."""
+    def start(
+        self,
+        request: str,
+        history: Sequence[tuple[str, str]] = (),
+    ) -> AgentTurn:
+        """Начать запрос и выполнить шаги до подтверждения или итога.
+
+        ``history`` — прошлые реплики чата парами ``(role, text)``, чтобы модель
+        понимала продолжение диалога («/disks/MYHARD» после «какие папки…»).
+        """
         if self._started:
             raise AgentError("Агент уже запущен: создайте новый экземпляр")
         text = request.strip()
@@ -227,7 +257,7 @@ class Agent:
             raise AgentError("Пустой запрос")
         self._started = True
         self.backend.reset()
-        self._messages = [Message("user", text)]
+        self._messages = [*_history_messages(history), Message("user", text)]
         self._report = AgentReport(request=text)
         return self._advance()
 
@@ -372,6 +402,17 @@ class Agent:
         self._events.append(
             AgentEvent("message", text=f"{plan.tool}: {result.message}", message_kind="thought")
         )
+        if plan.tool == "read_file" and result.ok and isinstance(result.data, Mapping):
+            content = result.data.get("content")
+            if isinstance(content, str) and content.strip():
+                path = result.data.get("path", plan.arguments.get("path", ""))
+                self._events.append(
+                    AgentEvent(
+                        "message",
+                        text=f"{path}:\n{content[:READ_OUTPUT_CHARS]}",
+                        message_kind="answer",
+                    )
+                )
 
     def _turn(
         self,
@@ -389,9 +430,9 @@ class Agent:
             self._events.append(
                 AgentEvent("message", text=report.answer, message_kind="answer")
             )
-        self._events.append(
-            AgentEvent("message", text=report.as_text(), message_kind="info")
-        )
+        summary = report.as_text()
+        if summary:
+            self._events.append(AgentEvent("message", text=summary, message_kind="info"))
         if report.cancelled:
             state, title = "done", "Отменено"
         elif report.problems:

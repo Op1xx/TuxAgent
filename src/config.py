@@ -41,6 +41,12 @@ THEMES: dict[str, str] = {
     "light": "Светлая",
 }
 
+DEVICES: dict[str, str] = {
+    "auto": "Авто",
+    "cpu": "CPU",
+    "gpu": "GPU",
+}
+
 
 def default_data_dir() -> Path:
     """Каталог runtime-данных проекта (``data/`` рядом с ``src/``)."""
@@ -64,6 +70,8 @@ class AppSettings:
     models_dir: str = field(default_factory=lambda: str(default_models_dir()))
     theme: str = "dark"
     warmup: bool = False
+    device: str = "auto"
+    idle_minutes: int = 5
 
 
 def _store(ini_path: Path | None = None) -> QSettings:
@@ -88,6 +96,13 @@ def _flag(store: QSettings, key: str, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _int(store: QSettings, key: str, default: int) -> int:
+    try:
+        return max(0, int(str(store.value(key, default))))
+    except (TypeError, ValueError):
+        return default
+
+
 def load_settings(ini_path: Path | None = None) -> AppSettings:
     """Прочитать настройки; при отсутствии файла вернуть значения по умолчанию."""
     defaults = AppSettings()
@@ -101,6 +116,8 @@ def load_settings(ini_path: Path | None = None) -> AppSettings:
         models_dir=_text(store, "paths/models", defaults.models_dir),
         theme=_choice(store, "ui/theme", defaults.theme, THEMES),
         warmup=_flag(store, "llm/warmup", defaults.warmup),
+        device=_choice(store, "llm/device", defaults.device, DEVICES),
+        idle_minutes=_int(store, "llm/idle_minutes", defaults.idle_minutes),
     )
     store.sync()
     return settings
@@ -117,6 +134,8 @@ def save_settings(settings: AppSettings, ini_path: Path | None = None) -> None:
     store.setValue("paths/models", settings.models_dir)
     store.setValue("ui/theme", settings.theme)
     store.setValue("llm/warmup", settings.warmup)
+    store.setValue("llm/device", settings.device)
+    store.setValue("llm/idle_minutes", settings.idle_minutes)
     store.sync()
 
 

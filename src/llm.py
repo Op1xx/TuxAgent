@@ -18,7 +18,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -278,6 +278,25 @@ INTENT_VALUES = frozenset({"call", "clarify", "refuse", "answer"})
 DEFAULT_MAX_TOKENS = 512
 DEFAULT_CONTEXT = 4096
 DEFAULT_SERVER_TIMEOUT = 180.0
+LOADING_RETRY_INTERVAL = 1.0
+GPU_OFFLOAD_LAYERS = 99
+# Оценка длины промпта без токенизатора: для русского текста ~2.2 символа на токен.
+CHARS_PER_TOKEN = 2.2
+PROMPT_RESERVE_TOKENS = 256
+
+
+def _trim_to_budget(
+    mapped: list[dict[str, str]], budget: int
+) -> list[dict[str, str]]:
+    """Выбросить самые старые сообщения, чтобы промпт влез в контекст модели."""
+    total = sum(len(item["content"]) for item in mapped)
+    dropped = 0
+    while total > budget and len(mapped) > 1:
+        total -= len(mapped.pop(0)["content"])
+        dropped += 1
+    if dropped:
+        logger.info("Промпт обрезан под контекст: отброшено сообщений — %d", dropped)
+    return mapped
 
 
 def _extract_json(text: str) -> str:
@@ -438,10 +457,15 @@ def build_system_prompt(
         "- Если просят найти файлы — вызывай find_files и не спрашивай, что делать с результатом.\n"
         "- Если просят прочитать, показать или проверить содержимое файла — вызывай read_file,\n"
         "  не отвечай по памяти и не выдумывай содержимое.\n"
+        "- Содержимое read_file приложение показывает пользователю само: не пересказывай\n"
+        "  файл и не копируй его в ответ, ответь одной короткой фразой.\n"
         "- Перед edit_file сначала прочитай файл через read_file, если его содержимое ещё\n"
         "  не пришло в результате инструмента.\n"
         "- Если просят проверить пакет — вызывай package_is_installed с именем пакета,\n"
         "  не спрашивай дистрибутив.\n"
+        "- Если назван путь или место, но не действие — вызывай list_dir, а не спрашивай.\n"
+        "- Если путь, имя или критерий был в предыдущем сообщении — используй его\n"
+        "  и не переспрашивай.\n"
         "- Shell-команд у тебя нет: только перечисленные инструменты.\n"
         "Инструменты:\n"
         f"{specs}\n"
@@ -452,6 +476,35 @@ def build_system_prompt(
         "Запрос: «Убери мусор»\n"
         'Ответ: {"intent":"clarify","tool_calls":[],"reply":"Уточните папку и критерий."}'
     )
+
+
+def build_response_schema(tools: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """JSON-схема ответа для constrained decoding.
+
+    Модель физически не может выдать невалидный JSON, чужой intent или
+    инструмент вне списка. Аргументы остаются свободным объектом: их
+    проверяет :class:`tools.Tool`.
+    """
+    names = [str(tool.get("name", "")) for tool in tools if tool.get("name")]
+    return {
+        "type": "object",
+        "properties": {
+            "intent": {"type": "string", "enum": ["call", "clarify", "refuse", "answer"]},
+            "tool_calls": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"type": "string", "enum": names or ["none"]},
+                        "args": {"type": "object"},
+                    },
+                    "required": ["tool", "args"],
+                },
+            },
+            "reply": {"type": "string"},
+        },
+        "required": ["intent", "tool_calls", "reply"],
+    }
 
 
 def find_llama_server(explicit: str | Path | None = None) -> str:
@@ -545,6 +598,13 @@ class LlamaCppBackend:
         self.request_timeout = request_timeout
         self._process: subprocess.Popen[bytes] | None = None
         self._port: int | None = None
+        self.on_status: Callable[[str], None] | None = None
+        self._structured = True
+
+    def _notify(self, text: str) -> None:
+        """Сообщить GUI о ходе загрузки модели (вызывается из рабочего потока)."""
+        if self.on_status is not None:
+            self.on_status(text)
 
     def reset(self) -> None:
         """Новый запрос не требует перезапуска сервера."""
@@ -557,17 +617,34 @@ class LlamaCppBackend:
         """Отправить диалог в llama-server и разобрать JSON-ответ."""
         self._ensure_server()
         system_prompt = build_system_prompt(tools, distro_name=self.distro_name)
+        budget = int(
+            (self.n_ctx - DEFAULT_MAX_TOKENS - PROMPT_RESERVE_TOKENS) * CHARS_PER_TOKEN
+        ) - len(system_prompt)
         payload = {
             "messages": [
                 {"role": "system", "content": system_prompt},
-                *self._map_messages(messages),
+                *self._map_messages(messages, budget_chars=max(0, budget)),
             ],
             "temperature": 0,
             "max_tokens": DEFAULT_MAX_TOKENS,
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        content = self._post(payload)
+        if self._structured:
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "tuxagent", "schema": build_response_schema(tools)},
+            }
+        try:
+            content = self._post(payload)
+        except LLMError as error:
+            message = str(error)
+            if not self._structured or "HTTP 400" not in message or "контекст" in message:
+                raise
+            logger.warning("llama-server не принял response_format, повтор без грамматики")
+            self._structured = False
+            payload.pop("response_format", None)
+            content = self._post(payload)
         return parse_llm_response(content)
     def warmup(self, tools: Sequence[Mapping[str, Any]]) -> None:
         """Загрузить модель и прогреть кэш промпта до первого запроса."""
@@ -590,7 +667,9 @@ class LlamaCppBackend:
         )
 
     @staticmethod
-    def _map_messages(messages: Sequence[Message]) -> list[dict[str, str]]:
+    def _map_messages(
+        messages: Sequence[Message], budget_chars: int | None = None
+    ) -> list[dict[str, str]]:
         mapped: list[dict[str, str]] = []
         for message in messages:
             if message.role == "system":
@@ -604,11 +683,24 @@ class LlamaCppBackend:
                 )
             else:
                 mapped.append({"role": message.role, "content": message.content})
+        if budget_chars is not None:
+            return _trim_to_budget(mapped, budget_chars)
         return mapped
 
     def _ensure_server(self) -> None:
         if self._process is not None and self._process.poll() is None:
             return
+        try:
+            self._start_server()
+        except LLMError:
+            if not self.n_gpu_layers:
+                raise
+            logger.warning("llama-server не поднялся с GPU, повтор на CPU")
+            self._notify("GPU недоступен, работаю на CPU")
+            self.n_gpu_layers = 0
+            self._start_server()
+
+    def _start_server(self) -> None:
         self._port = _free_port()
         command = [
             self.server_path,
@@ -676,14 +768,7 @@ class LlamaCppBackend:
             data=data,
             headers={"Content-Type": "application/json"},
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
-                raw = response.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as error:
-            body = error.read().decode("utf-8", errors="replace")
-            raise LLMError(f"llama-server HTTP {error.code}: {body[:500]}") from error
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise LLMError(f"llama-server недоступен: {error}") from error
+        raw = self._read(request)
 
         try:
             result = json.loads(raw)
@@ -699,6 +784,43 @@ class LlamaCppBackend:
         if not isinstance(content, str) or not content.strip():
             raise LLMError("llama-server вернул пустой ответ")
         return content
+
+    def _read(self, request: urllib.request.Request) -> str:
+        """Прочитать ответ сервера, дожидаясь окончания загрузки модели.
+
+        Пока модель грузится, ``/health`` уже может отвечать 200, а
+        ``/v1/chat/completions`` — 503 ``Loading model``. Повторяем запрос,
+        пока не выйдет ``load_timeout``.
+        """
+        deadline = time.monotonic() + self.load_timeout
+        waiting = False
+        while True:
+            try:
+                with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
+                    raw = response.read().decode("utf-8", errors="replace")
+                if waiting:
+                    self._notify("Думаю…")
+                return raw
+            except urllib.error.HTTPError as error:
+                body = error.read().decode("utf-8", errors="replace")
+                if error.code == 400 and "context size" in body.lower():
+                    raise LLMError(
+                        "Запрос не помещается в контекст модели. Сократите запрос."
+                    ) from error
+                if error.code == 503 and "loading" in body.lower():
+                    if time.monotonic() >= deadline:
+                        raise LLMError(
+                            "Модель ещё загружается. Подождите немного и повторите запрос."
+                        ) from error
+                    if not waiting:
+                        waiting = True
+                        logger.info("llama-server загружает модель, ждём")
+                        self._notify("Загружаю модель…")
+                    time.sleep(LOADING_RETRY_INTERVAL)
+                    continue
+                raise LLMError(f"llama-server HTTP {error.code}: {body[:500]}") from error
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                raise LLMError(f"llama-server недоступен: {error}") from error
 
     def close(self) -> None:
         """Остановить llama-server, если он был запущен этим бэкендом."""
@@ -724,6 +846,7 @@ def create_backend(
     distro_name: str = "",
     server_path: str | Path | None = None,
     n_gpu_layers: int = 0,
+    device: str = "auto",
     data_dir: str | Path | None = None,
 ) -> LLMBackend:
     """Создать LLM-бэкенд по имени из настроек."""
@@ -731,6 +854,8 @@ def create_backend(
         return MockBackend(scenarios_path)
     if name == "llama_cpp":
         resolved = resolve_model_path(model_path, models_dir)
+        if device in ("auto", "gpu"):
+            n_gpu_layers = max(n_gpu_layers, GPU_OFFLOAD_LAYERS)
         log_path = Path(data_dir).expanduser() / "logs" / "llama-server.log" if data_dir else None
         return LlamaCppBackend(
             resolved,

@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from agent import Agent, AgentError, AgentTurn
+from agent import Agent, AgentError, AgentTurn, _result_message
 from llm import LLMResponse, Message, MockBackend, MockScenario, MockScript, MockStep, ToolCall
 from package_managers import Command, CommandResult
 from safety import PathPolicy, RiskDecision, RiskLevel
@@ -90,6 +90,45 @@ def make_agent(
 
 def control_kinds(turn: AgentTurn) -> list[str]:
     return [event.kind for event in turn.events]
+
+
+def test_agent_passes_chat_history_to_backend() -> None:
+    class HistoryBackend:
+        def __init__(self) -> None:
+            self.messages: list[Message] = []
+
+        def reset(self) -> None:
+            pass
+
+        def complete(self, messages: Any, tools: Any) -> LLMResponse:
+            self.messages = list(messages)
+            return LLMResponse(content="Привет")
+
+    backend = HistoryBackend()
+    agent = Agent(backend, ToolRegistry([]))
+
+    agent.start(
+        "/disks/MYHARD",
+        history=[("user", "какие папки на диске"), ("assistant", "уточните путь")],
+    )
+
+    assert [message.role for message in backend.messages] == ["user", "assistant", "user"]
+    assert backend.messages[0].content == "какие папки на диске"
+    assert backend.messages[-1].content == "/disks/MYHARD"
+
+
+def test_plain_answer_has_no_report_text() -> None:
+    backend = script(MockStep(reply="Привет"))
+    agent = make_agent(backend, RecordingTool(PathPolicy()))
+
+    turn = agent.start("привет")
+
+    assert turn.done
+    assert turn.report is not None
+    assert turn.report.as_text() == ""
+    assert not any(
+        event.kind == "message" and event.message_kind == "info" for event in turn.events
+    )
 
 
 def test_agent_runs_safe_tool_and_builds_report() -> None:
@@ -504,3 +543,58 @@ def test_agent_repairs_invalid_arguments() -> None:
     assert tool.calls == ["fixed"]
     assert turn.report is not None
     assert turn.report.records[0].ok
+
+
+def test_tool_result_is_truncated_for_the_model() -> None:
+    call = ToolCall("list_dir", {"path": "/"})
+    result = ToolResult(True, "Элементов: 200", {"items": [{"path": "/very/long"}] * 200})
+
+    text = _result_message(call, result)
+
+    assert len(text) < 1200
+    assert "обрезано" in text
+
+
+class ReadFileStub(Tool):
+    name = "read_file"
+    description = "Читает файл."
+    parameters = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
+    }
+
+    def plan(self, arguments: Any) -> ToolPlan:
+        args = self.validate(arguments)
+        return ToolPlan(
+            self.name,
+            args,
+            RiskDecision(RiskLevel.SAFE, "Чтение"),
+            f"Прочитать {args['path']}",
+            reversible=True,
+        )
+
+    def _execute(self, arguments: dict[str, Any], *, confirmed: bool) -> ToolResult:
+        return ToolResult(
+            True,
+            f"Прочитано {arguments['path']}: 2 байт",
+            {"path": arguments["path"], "content": "{}"},
+        )
+
+
+def test_agent_shows_read_file_content_itself() -> None:
+    backend = script(
+        MockStep(tool="read_file", arguments={"path": "/tmp/a.json"}),
+        MockStep(reply="Готово"),
+    )
+    agent = make_agent(backend, ReadFileStub(PathPolicy()))
+
+    turn = agent.start("покажи /tmp/a.json")
+
+    answers = [
+        event.text
+        for event in turn.events
+        if event.kind == "message" and event.message_kind == "answer"
+    ]
+    assert any("/tmp/a.json" in text and "{}" in text for text in answers)

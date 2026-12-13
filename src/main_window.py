@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -81,6 +82,7 @@ def build_agent(settings: AppSettings, backend: LLMBackend | None = None) -> Age
         models_dir=settings.models_dir,
         distro_name=distro_name,
         data_dir=settings.data_dir,
+        device=settings.device,
     )
     return Agent(backend, registry, package_ops_allowed=warning is None)
 
@@ -98,6 +100,8 @@ class MainWindow(QWidget):
     """Главное окно: чаты, ввод запроса, задачи, статус и настройки."""
 
     settings_changed = pyqtSignal(object)
+    # Подсказка из рабочего потока (загрузка модели) — безопасна через сигнал.
+    status_hint = pyqtSignal(str)
 
     def __init__(
         self,
@@ -122,7 +126,13 @@ class MainWindow(QWidget):
         self._backend_key: tuple[str, str, str] | None = None
         self._warmup: AgentTask | None = None
         self._task: AgentTask | None = None
+        self._last_activity = time.monotonic()
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(30_000)
+        self._idle_timer.timeout.connect(self._maybe_unload_model)
+        self._idle_timer.start()
         self._connect_signals()
+        self.status_hint.connect(lambda text: self.set_status("thinking", text))
         self._update_panel_buttons()
         self.set_status("idle", "Ожидание запроса")
         self._restore_chats()
@@ -201,6 +211,11 @@ class MainWindow(QWidget):
         """Параметры, при смене которых llama-server нужно перезапустить."""
         return (self._settings.llm_backend, self._settings.model_path, self._settings.models_dir)
 
+    def _attach_status_hint(self, backend: LLMBackend) -> None:
+        """Показать «Загружаю модель…», пока llama-server ещё грузится."""
+        if hasattr(backend, "on_status"):
+            backend.on_status = self.status_hint.emit  # type: ignore[attr-defined]
+
     def _prepare_backend(self) -> None:
         """Закрыть старый бэкенд, если сменились бэкенд или модель."""
         if self._backend_signature() != self._backend_key:
@@ -218,6 +233,7 @@ class MainWindow(QWidget):
             return
         self._backend = agent.backend
         self._backend_key = self._backend_signature()
+        self._attach_status_hint(agent.backend)
         warmup = getattr(agent.backend, "warmup", None)
         if not callable(warmup):
             return
@@ -239,6 +255,22 @@ class MainWindow(QWidget):
 
     def _request_running(self) -> bool:
         return self._task is not None and self._task.isRunning()
+
+    def _warmup_running(self) -> bool:
+        return self._warmup is not None and self._warmup.isRunning()
+
+    def _maybe_unload_model(self) -> None:
+        """Выгрузить модель после простоя: на 8 ГБ RAM llama-server держит ~4.5 ГБ."""
+        minutes = self._settings.idle_minutes
+        if minutes <= 0 or self._backend is None:
+            return
+        if self._request_running() or self._warmup_running():
+            return
+        if time.monotonic() - self._last_activity < minutes * 60:
+            return
+        logger.info("Выгружаю модель после %s мин простоя", minutes)
+        self._close_backend()
+        self.set_status("idle", "Модель выгружена — загрузится при следующем запросе")
 
     def _close_backend(self) -> None:
         """Остановить llama-server, если он поднят этим окном."""
@@ -516,6 +548,23 @@ class MainWindow(QWidget):
             self.set_status("thinking", "Думаю…")
         self._start_agent(chat.id, text)
 
+    def _chat_history(self, chat_id: str) -> list[tuple[str, str]]:
+        """Прошлые реплики чата для модели: команды пользователя и ответы агента.
+
+        Последнее сообщение — только что добавленная команда, её агент получает
+        отдельно как ``request``.
+        """
+        chat = self._chat_by_id(chat_id)
+        if chat is None:
+            return []
+        pairs: list[tuple[str, str]] = []
+        for message in chat.messages[:-1]:
+            if message.kind == "command":
+                pairs.append(("user", message.text.removeprefix("› ")))
+            elif message.kind == "answer":
+                pairs.append(("assistant", message.text))
+        return pairs
+
     def _start_agent(self, chat_id: str, request: str) -> None:
         """Собрать агента и запустить первую фазу запроса."""
         self._prepare_backend()
@@ -528,10 +577,13 @@ class MainWindow(QWidget):
             return
         self._backend = agent.backend
         self._backend_key = self._backend_signature()
+        self._attach_status_hint(agent.backend)
         self._agent = agent
         self._set_busy(True)
+        self._last_activity = time.monotonic()
         self.set_status("thinking", "Думаю…")
-        self._run_phase(chat_id, lambda: agent.start(request))
+        history = self._chat_history(chat_id)
+        self._run_phase(chat_id, lambda: agent.start(request, history))
 
     def _run_phase(self, chat_id: str, work: Callable[[], AgentTurn]) -> None:
         """Выполнить одну фазу цикла в фоне, не блокируя окно."""
@@ -549,6 +601,7 @@ class MainWindow(QWidget):
 
     def _on_turn(self, chat_id: str, turn: AgentTurn) -> None:
         """Применить события хода и либо спросить подтверждение, либо закончить."""
+        self._last_activity = time.monotonic()
         for event in turn.events:
             self._apply_event(chat_id, event)
         self._save_chats()
@@ -570,6 +623,7 @@ class MainWindow(QWidget):
 
     def _on_agent_failure(self, chat_id: str, message: str) -> None:
         logger.warning("Агентный цикл завершился ошибкой: %s", message)
+        self._last_activity = time.monotonic()
         self._append_agent_message(chat_id, "info", f"Ошибка агента: {message}")
         self.set_status("error", "Ошибка агента")
         self._set_busy(False)

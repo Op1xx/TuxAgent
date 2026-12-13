@@ -386,10 +386,66 @@
               </item>
              </layout>
             </item>
-            <item row="2" column="0" colspan="2">
+            <item row="2" column="0">
+             <widget class="QLabel" name="deviceLabel">
+              <property name="text">
+               <string>Устройство</string>
+              </property>
+              <property name="fieldLabel" stdset="0">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+            <item row="2" column="1">
+             <widget class="QComboBox" name="deviceCombo">
+              <property name="sizePolicy">
+               <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                <horstretch>0</horstretch>
+                <verstretch>0</verstretch>
+               </sizepolicy>
+              </property>
+             </widget>
+            </item>
+            <item row="3" column="0" colspan="2">
+             <widget class="QLabel" name="deviceHint">
+              <property name="text">
+               <string>Проверка памяти выполняется по размеру модели, контексту и доступной RAM/VRAM.</string>
+              </property>
+              <property name="fieldHint" stdset="0">
+               <bool>true</bool>
+              </property>
+              <property name="wordWrap">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+            <item row="4" column="0" colspan="2">
              <widget class="QCheckBox" name="warmupCheck">
               <property name="text">
-               <string>Прогреть модель при запуске: первый запрос быстрее, но память занята сразу</string>
+               <string>Прогреть модель при запуске: первый запрос быстрее, но память занята сразу. После выгрузки по простою прогрев не сохраняется.</string>
+              </property>
+             </widget>
+            </item>
+            <item row="5" column="0">
+             <widget class="QLabel" name="idleLabel">
+              <property name="text">
+               <string>Выгрузка</string>
+              </property>
+              <property name="fieldLabel" stdset="0">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+            <item row="5" column="1">
+             <widget class="QSpinBox" name="idleSpin">
+              <property name="specialValueText">
+               <string>не выгружать</string>
+              </property>
+              <property name="suffix">
+               <string> мин простоя</string>
+              </property>
+              <property name="maximum">
+               <number>120</number>
               </property>
              </widget>
             </item>

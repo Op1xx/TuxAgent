@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+import tools
 from audit import AuditLogger
 from package_managers import Command, CommandResult, PackageManagerError, PackageSearchResult
 from safety import (
@@ -656,3 +657,51 @@ def test_package_tool_reports_manager_failure(
     result = searcher.execute(searcher.plan({"query": "vlc"}))
     assert not result.ok
     assert "search failed" in result.message
+
+
+def test_list_dir_uses_unique_candidate(
+    policy: PathPolicy, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = home / "sub" / "MYHARD"
+    target.mkdir(parents=True)
+    (target / "note.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr(tools, "SUGGEST_MOUNTS", ())
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+
+    lister = ListDirTool(policy)
+    result = lister.execute(lister.plan({"path": str(home / "MYHARD")}))
+
+    assert result.ok
+    assert [item["name"] for item in result.data["items"]] == ["note.txt"]
+
+
+def test_read_file_uses_unique_candidate(
+    policy: PathPolicy, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = home / "real.json"
+    real.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(tools, "_find_by_name", lambda name: [real])
+
+    reader = ReadFileTool(policy)
+    result = reader.execute(reader.plan({"path": str(home / "missing.json")}))
+
+    assert result.ok
+    assert str(real) in result.message
+    assert result.data["content"] == "{}"
+
+
+def test_read_file_keeps_error_when_candidates_are_ambiguous(
+    policy: PathPolicy, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = home / "a" / "same.json"
+    second = home / "b" / "same.json"
+    for path in (first, second):
+        path.parent.mkdir()
+        path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(tools, "_find_by_name", lambda name: [first, second])
+
+    reader = ReadFileTool(policy)
+    result = reader.execute(reader.plan({"path": str(home / "missing.json")}))
+
+    assert not result.ok
+    assert "Похожие пути" in result.message

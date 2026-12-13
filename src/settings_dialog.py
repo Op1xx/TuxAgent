@@ -9,6 +9,7 @@ from PyQt6 import uic
 from PyQt6.QtWidgets import QComboBox, QDialog, QFileDialog, QLineEdit, QWidget
 
 from config import (
+    DEVICES,
     DISTRO_CHOICES,
     DISTRO_MODES,
     LLM_BACKENDS,
@@ -24,6 +25,8 @@ from distro import (
     DistroInfo,
     detect_distro,
 )
+from hardware import check_devices
+from llm import DEFAULT_CONTEXT, LLMError, find_llama_server
 
 
 class SettingsDialog(QDialog):
@@ -52,16 +55,20 @@ class SettingsDialog(QDialog):
             self.backendCombo.addItem(label, key)
         for key, label in THEMES.items():
             self.themeCombo.addItem(label, key)
+        for key, label in DEVICES.items():
+            self.deviceCombo.addItem(label, key)
 
     def _load_values(self) -> None:
         self._select(self.distroMode, self._settings.distro_mode)
         self._select(self.distroOverride, self._settings.distro_override or "debian")
         self._select(self.backendCombo, self._settings.llm_backend)
         self._select(self.themeCombo, self._settings.theme)
+        self._select(self.deviceCombo, self._settings.device)
         self.modelPath.setText(self._settings.model_path)
         self.dataDir.setText(self._settings.data_dir)
         self.modelsDir.setText(self._settings.models_dir)
         self.warmupCheck.setChecked(self._settings.warmup)
+        self.idleSpin.setValue(self._settings.idle_minutes)
         self._sync_enabled()
 
     @staticmethod
@@ -76,6 +83,7 @@ class SettingsDialog(QDialog):
         self.distroMode.currentIndexChanged.connect(self._sync_enabled)
         self.distroOverride.currentIndexChanged.connect(self._update_distro_hint)
         self.backendCombo.currentIndexChanged.connect(self._sync_enabled)
+        self.modelPath.editingFinished.connect(self._update_device_hint)
         self.browseModelBtn.clicked.connect(self._browse_model)
         self.browseDataBtn.clicked.connect(lambda: self._browse_dir(self.dataDir))
         self.browseModelsBtn.clicked.connect(lambda: self._browse_dir(self.modelsDir))
@@ -88,6 +96,40 @@ class SettingsDialog(QDialog):
         self.modelPath.setEnabled(needs_file)
         self.browseModelBtn.setEnabled(needs_file)
         self._update_distro_hint()
+        self._update_device_hint()
+
+    def _update_device_hint(self) -> None:
+        """Показать, что влезает в память, и отключить недоступное устройство."""
+        model = self.modelPath.text().strip()
+        if self.backendCombo.currentData() != "llama_cpp":
+            model = ""
+        try:
+            server = find_llama_server()
+        except LLMError:
+            server = None
+
+        statuses = check_devices(model or None, DEFAULT_CONTEXT, server_path=server)
+        by_key = {status.key: status for status in statuses}
+        parts = [
+            f"{DEVICES[status.key]}: {'доступно' if status.available else 'недоступно'} — "
+            f"{status.reason}"
+            for status in statuses
+        ]
+        text = ". ".join(parts) + "."
+        self.deviceHint.setText(text)
+        self.deviceHint.setToolTip(text)
+
+        combo_model = self.deviceCombo.model()
+        for index in range(self.deviceCombo.count()):
+            key = str(self.deviceCombo.itemData(index))
+            status = by_key.get(key)
+            item = combo_model.item(index) if hasattr(combo_model, "item") else None
+            if item is not None:
+                item.setEnabled(status is None or status.available)
+
+        current = str(self.deviceCombo.currentData())
+        if current in by_key and not by_key[current].available:
+            self._select(self.deviceCombo, "auto")
 
     def _update_distro_hint(self) -> None:
         """Показать реальную систему и предупредить о ручном расхождении."""
@@ -158,4 +200,6 @@ class SettingsDialog(QDialog):
             models_dir=self.modelsDir.text().strip() or str(default_models_dir()),
             theme=self.themeCombo.currentData(),
             warmup=self.warmupCheck.isChecked(),
+            device=self.deviceCombo.currentData(),
+            idle_minutes=self.idleSpin.value(),
         )

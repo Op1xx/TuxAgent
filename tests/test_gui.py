@@ -18,7 +18,7 @@ from app import apply_stylesheet, create_application
 from config import AppSettings
 from confirm_dialog import ConfirmDialog
 from distro import DistroFamily, DistroInfo
-from llm import LLMBackend, MockBackend, MockScenario, MockScript, MockStep
+from llm import LLMBackend, Message, MockBackend, MockScenario, MockScript, MockStep
 from main_window import MainWindow, TaskItem, build_agent
 from safety import PathPolicy, RiskDecision, RiskLevel
 from settings_dialog import SettingsDialog
@@ -127,6 +127,75 @@ def test_window_keeps_one_backend_for_all_requests(
     assert first is not None
     assert passed[0] is None
     assert passed[1] is first
+
+
+def test_second_request_includes_chat_history(
+    qtbot, settings: AppSettings
+) -> None:
+    class HistoryBackend(MockBackend):
+        def __init__(self, **kwargs) -> None:
+            super().__init__(**kwargs)
+            self.seen: list[list[Message]] = []
+
+        def complete(self, messages, tools):  # noqa: ANN001, ANN201
+            self.seen.append(list(messages))
+            return super().complete(messages, tools)
+
+    backend = HistoryBackend(
+        script=MockScript(
+            (MockScenario("gui", (re.compile(".*"),), (MockStep(reply="Готово."),)),),
+            fallback="Готово.",
+        )
+    )
+    window = MainWindow(
+        settings,
+        agent_factory=lambda _settings, current=None: Agent(
+            current or backend, ToolRegistry([])
+        ),
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    window.promptInput.setPlainText("какие папки на диске MYHARD")
+    window._submit(window.promptInput)
+    wait_for_agent(qtbot, window)
+
+    window.promptInput.setPlainText("/disks/MYHARD")
+    window._submit(window.promptInput)
+    wait_for_agent(qtbot, window)
+
+    second = backend.seen[-1]
+    assert [message.role for message in second] == ["user", "assistant", "user"]
+    assert second[0].content == "какие папки на диске MYHARD"
+    assert second[-1].content == "/disks/MYHARD"
+
+
+def test_window_shows_model_loading_hint(qtbot, settings: AppSettings) -> None:
+    class LoadingBackend(MockBackend):
+        on_status = None
+
+    backend = LoadingBackend(
+        script=MockScript(
+            (MockScenario("gui", (re.compile(".*"),), (MockStep(reply="Готово."),)),),
+            fallback="Готово.",
+        )
+    )
+    window = MainWindow(
+        settings,
+        agent_factory=lambda _settings, current=None: Agent(
+            current or backend, ToolRegistry([])
+        ),
+    )
+    qtbot.addWidget(window)
+    window.show()
+
+    window.promptInput.setPlainText("привет")
+    window._submit(window.promptInput)
+    wait_for_agent(qtbot, window)
+
+    assert callable(backend.on_status)
+    backend.on_status("Загружаю модель…")
+    assert window.statusText.text() == "Загружаю модель…"
 
 
 def test_application_and_stylesheet(qapp: QApplication, settings: AppSettings) -> None:
@@ -635,3 +704,62 @@ def test_build_agent_blocks_package_ops_on_distro_mismatch(
     agent = build_agent(manual)
 
     assert agent.package_ops_allowed is False
+
+
+def test_settings_dialog_disables_unavailable_device(
+    qtbot, qapp: QApplication, settings: AppSettings, monkeypatch
+) -> None:
+    from hardware import GB
+
+    monkeypatch.setattr("hardware.read_ram", lambda: (8 * GB, 8 * GB))
+    monkeypatch.setattr("hardware.list_devices", lambda server_path=None: [])
+
+    dialog = SettingsDialog(settings)
+    qtbot.addWidget(dialog)
+
+    gpu_index = dialog.deviceCombo.findData("gpu")
+    assert gpu_index >= 0
+    assert not dialog.deviceCombo.model().item(gpu_index).isEnabled()
+    assert "недоступно" in dialog.deviceHint.text()
+
+
+def test_settings_dialog_saves_device(qtbot, qapp: QApplication, settings: AppSettings) -> None:
+    dialog = SettingsDialog(settings)
+    qtbot.addWidget(dialog)
+
+    dialog._select(dialog.deviceCombo, "cpu")
+
+    assert dialog.result_settings().device == "cpu"
+
+
+def test_window_unloads_model_after_idle(qtbot, settings: AppSettings) -> None:
+    import time
+
+    closed: list[bool] = []
+
+    class ClosingBackend(MockBackend):
+        def close(self) -> None:
+            closed.append(True)
+
+    backend = ClosingBackend(
+        script=MockScript(
+            (MockScenario("gui", (re.compile(".*"),), (MockStep(reply="Готово."),)),),
+            fallback="Готово.",
+        )
+    )
+    window = MainWindow(
+        replace(settings, idle_minutes=1),
+        agent_factory=lambda _settings, current=None: Agent(
+            current or backend, ToolRegistry([])
+        ),
+    )
+    qtbot.addWidget(window)
+    window._backend = backend
+    window._backend_key = ("llama_cpp", "", "auto")
+    window._last_activity = time.monotonic() - 3600
+
+    window._maybe_unload_model()
+
+    assert closed == [True]
+    assert window._backend is None
+    assert "выгружена" in window.statusText.text()

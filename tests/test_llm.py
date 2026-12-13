@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
+import llm
 from llm import (
     DEFAULT_SCENARIOS_PATH,
     BackendNotImplementedError,
+    LlamaCppBackend,
     LLMError,
     Message,
     MockBackend,
@@ -225,3 +229,98 @@ def test_resolve_model_path_validates_gguf(tmp_path: Path) -> None:
     fake.write_bytes(b"NOPE" + b"\0" * (1024 * 1024))
     with pytest.raises(LLMError, match="не является GGUF"):
         resolve_model_path(fake)
+
+
+def _llama_backend(load_timeout: float = 5.0) -> LlamaCppBackend:
+    """Бэкенд без запуска llama-server: нужен только HTTP-разбор."""
+    backend = object.__new__(LlamaCppBackend)
+    backend.load_timeout = load_timeout
+    backend.request_timeout = 1.0
+    backend.on_status = None
+    return backend
+
+
+class _Response:
+    def __init__(self, body: str) -> None:
+        self._body = body.encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+def test_llama_backend_waits_while_model_loads(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers = [
+        urllib.error.HTTPError(
+            "http://127.0.0.1/",
+            503,
+            "Service Unavailable",
+            {},
+            BytesIO(b'{"error":{"message":"Loading model"}}'),
+        ),
+        _Response('{"choices":[{"message":{"content":"ok"}}]}'),
+    ]
+    statuses: list[str] = []
+
+    def fake_urlopen(*args: object, **kwargs: object) -> _Response:
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llm.time, "sleep", lambda _seconds: None)
+    backend = _llama_backend()
+    backend.on_status = statuses.append
+
+    raw = backend._read(llm.urllib.request.Request("http://127.0.0.1/"))
+
+    assert "ok" in raw
+    assert statuses == ["Загружаю модель…", "Думаю…"]
+
+
+def test_llama_backend_reports_model_still_loading(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(*args: object, **kwargs: object) -> _Response:
+        raise urllib.error.HTTPError(
+            "http://127.0.0.1/",
+            503,
+            "Service Unavailable",
+            {},
+            BytesIO(b'{"error":{"message":"Loading model"}}'),
+        )
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llm.time, "sleep", lambda _seconds: None)
+    backend = _llama_backend(load_timeout=0.0)
+
+    with pytest.raises(LLMError, match="ещё загружается"):
+        backend._read(llm.urllib.request.Request("http://127.0.0.1/"))
+
+
+def test_map_messages_drops_oldest_to_fit_context() -> None:
+    messages = [Message("user", "x" * 1000) for _ in range(5)]
+    messages.append(Message("user", "последний"))
+
+    mapped = LlamaCppBackend._map_messages(messages, budget_chars=1500)
+
+    assert mapped[-1]["content"] == "последний"
+    assert len(mapped) < len(messages)
+
+
+def test_create_backend_maps_device_to_gpu_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF" + b"\0" * (1024 * 1024))
+    monkeypatch.setattr(llm, "find_llama_server", lambda explicit=None: "/bin/true")
+
+    auto = create_backend("llama_cpp", model_path=model, device="auto")
+    cpu = create_backend("llama_cpp", model_path=model, device="cpu")
+
+    assert auto.n_gpu_layers == llm.GPU_OFFLOAD_LAYERS
+    assert cpu.n_gpu_layers == 0

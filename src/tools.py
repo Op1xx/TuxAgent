@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import difflib
 import fnmatch
+import glob
 import logging
 import os
 import shutil
 import tempfile
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -205,6 +207,50 @@ def _entry_info(path: Path, *, is_dir: bool | None = None) -> JsonObject:
     }
 
 
+SUGGEST_LIMIT = 3
+SUGGEST_DEPTH = 4
+SUGGEST_DEADLINE = 1.0
+SUGGEST_SKIP = frozenset({".cache", ".git", ".venv", "node_modules", "__pycache__", ".mozilla"})
+SUGGEST_MOUNTS = ("/mnt", "/media", "/disks", "/run/media")
+
+
+def _find_by_name(name: str) -> list[Path]:
+    """Найти пути с таким именем: точки монтирования, затем домашний каталог.
+
+    Модель не знает файловой системы и угадывает пути, поэтому при промахе
+    инструмент возвращает реальные кандидаты — их достаточно скопировать.
+    """
+    found: list[Path] = []
+    for root in SUGGEST_MOUNTS:
+        base = Path(root)
+        if not base.is_dir():
+            continue
+        for depth in (1, 2):
+            pattern = "/".join(["*"] * depth + [glob.escape(name)])
+            try:
+                matches = sorted(base.glob(pattern))
+            except OSError:
+                continue
+            found.extend(item for item in matches if item.exists() or item.is_symlink())
+            if len(found) >= SUGGEST_LIMIT:
+                return found[:SUGGEST_LIMIT]
+
+    home = Path.home()
+    home_depth = len(home.parts)
+    deadline = time.monotonic() + SUGGEST_DEADLINE
+    for root, dirs, files in os.walk(home, followlinks=False):
+        dirs[:] = [item for item in dirs if item not in SUGGEST_SKIP]
+        if len(Path(root).parts) - home_depth >= SUGGEST_DEPTH:
+            dirs[:] = []
+        if name in dirs or name in files:
+            found.append(Path(root) / name)
+            if len(found) >= SUGGEST_LIMIT:
+                break
+        if time.monotonic() > deadline:
+            break
+    return found[:SUGGEST_LIMIT]
+
+
 class Tool(ABC):
     """Базовый инструмент с JSON-схемой и аудитом."""
 
@@ -308,6 +354,33 @@ class _PathTool(Tool):
             return self.policy.resolve(path)
         return decision.path
 
+    def _suggest(self, path: Path) -> str:
+        """Подсказка с реальными путями, если имя не найдено по указанному пути."""
+        name = path.name
+        if not name or name in (".", ".."):
+            return ""
+        found = _find_by_name(name)
+        if not found:
+            return ""
+        return " Похожие пути: " + ", ".join(str(item) for item in found)
+
+    def _alternative(self, path: Path) -> Path | None:
+        """Единственный безопасный файл с тем же именем: читаем его вместо промаха.
+
+        Модель угадывает путь и не умеет сама исправляться; если файл с таким
+        именем ровно один и чтение разрешено политикой, подменяем путь и
+        сообщаем, какой файл прочитан на самом деле.
+        """
+        if path.exists() or path.is_symlink():
+            return None
+        found = _find_by_name(path.name)
+        if len(found) != 1:
+            return None
+        candidate = found[0]
+        if self.policy.check(candidate, self.operation).level is not RiskLevel.SAFE:
+            return None
+        return candidate
+
 
 class FindFilesTool(_PathTool):
     name = "find_files"
@@ -352,7 +425,7 @@ class FindFilesTool(_PathTool):
         if "/" in pattern or "\\" in pattern or pattern in (".", ".."):
             return ToolResult(False, "Шаблон должен быть именем файла, а не путём")
         if not path.exists() and not path.is_symlink():
-            return ToolResult(False, f"Путь не существует: {path}")
+            return ToolResult(False, f"Путь не существует: {path}.{self._suggest(path)}")
 
         max_results = arguments["max_results"]
         items: list[JsonObject] = []
@@ -423,7 +496,10 @@ class ListDirTool(_PathTool):
     def _execute(self, arguments: JsonObject, *, confirmed: bool) -> ToolResult:
         path = self._require(arguments["path"], confirmed=confirmed)
         if not path.is_dir():
-            return ToolResult(False, f"Это не каталог: {path}")
+            alternative = self._alternative(path)
+            if alternative is None:
+                return ToolResult(False, f"Это не каталог: {path}.{self._suggest(path)}")
+            path = alternative
         items: list[JsonObject] = []
         for entry in sorted(path.iterdir(), key=lambda item: item.name):
             if not arguments["include_hidden"] and entry.name.startswith("."):
@@ -513,7 +589,10 @@ class ReadFileTool(_PathTool):
     def _execute(self, arguments: JsonObject, *, confirmed: bool) -> ToolResult:
         path = self._require(arguments["path"], confirmed=confirmed)
         if not path.is_file():
-            return ToolResult(False, f"Это не файл: {path}")
+            alternative = self._alternative(path)
+            if alternative is None:
+                return ToolResult(False, f"Это не файл: {path}.{self._suggest(path)}")
+            path = alternative
         max_bytes = arguments["max_bytes"]
         try:
             size = path.stat().st_size
@@ -527,7 +606,7 @@ class ReadFileTool(_PathTool):
             return ToolResult(False, f"Файл похож на бинарный: {path}")
         return ToolResult(
             True,
-            f"Прочитано байт: {len(data)}",
+            f"Прочитано {path}: {len(data)} байт",
             {
                 "path": _json_path(path),
                 "size": size,
