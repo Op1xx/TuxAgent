@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import struct
 import subprocess
@@ -86,6 +87,24 @@ def read_ram() -> tuple[int, int]:
     return total, available
 
 
+def backend_env(server_path: str | Path | None) -> dict[str, str]:
+    """Окружение для llama-server: подхватить CUDA-бэкенд, лежащий рядом.
+
+    ``ollama-cuda`` ставит ``libggml-cuda.so`` в ``cuda_v13/`` рядом с сервером,
+    но CPU-бинарник сам его не ищет. ``GGML_BACKEND_PATH`` указывает файл.
+    """
+    env = dict(os.environ)
+    if env.get("GGML_BACKEND_PATH") or not server_path:
+        return env
+    base = Path(server_path).resolve().parent
+    candidates = sorted(base.glob("cuda_*/libggml-cuda.so"))
+    if not candidates:
+        candidates = sorted(base.glob("libggml-cuda.so"))
+    if candidates:
+        env["GGML_BACKEND_PATH"] = str(candidates[-1])
+    return env
+
+
 def list_devices(server_path: str | Path | None = None) -> list[Device]:
     """GPU-устройства, которые видит llama.cpp; пустой список — GPU недоступен."""
     if not server_path:
@@ -97,6 +116,7 @@ def list_devices(server_path: str | Path | None = None) -> list[Device]:
             text=True,
             timeout=15,
             check=False,
+            env=backend_env(server_path),
         )
     except (OSError, subprocess.SubprocessError) as error:
         logger.info("Не удалось получить список устройств: %s", error)

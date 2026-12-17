@@ -705,3 +705,12 @@ def test_read_file_keeps_error_when_candidates_are_ambiguous(
 
     assert not result.ok
     assert "Похожие пути" in result.message
+
+
+def test_find_files_from_root_suggests_home(policy: PathPolicy) -> None:
+    tool = FindFilesTool(policy)
+
+    plan = tool.plan({"path": "/", "pattern": "*.json", "recursive": True})
+
+    assert plan.denied
+    assert 'path="~"' in plan.decision.reason

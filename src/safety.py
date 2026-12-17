@@ -189,14 +189,7 @@ class PathPolicy:
                     operation,
                     recursive,
                 )
-            if recursive and not within_allowed:
-                return RiskDecision(
-                    RiskLevel.CONFIRM,
-                    f"Рекурсивный поиск вне ~ и /tmp затронет {resolved}",
-                    resolved,
-                    operation,
-                    recursive,
-                )
+            # Поиск и чтение — всегда автономны: они ничего не меняют.
             return RiskDecision(
                 RiskLevel.SAFE,
                 f"Чтение {resolved}",

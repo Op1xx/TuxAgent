@@ -36,8 +36,9 @@ HISTORY_CHARS = 500
 # Результат инструмента уходит в модель: list_dir/find_files/read_file могут
 # вернуть килобайты, а контекст модели — 4096 токенов.
 TOOL_RESULT_CHARS = 1000
-# Содержимое файла показываем в чате как есть: 4B пересказывает его с ошибками.
+# Содержимое файла и списки показываем в чате как есть: 4B пересказывает их с ошибками.
 READ_OUTPUT_CHARS = 4000
+RESULT_ITEMS_SHOWN = 15
 
 
 def _history_messages(history: Sequence[tuple[str, str]]) -> list[Message]:
@@ -296,6 +297,10 @@ class Agent:
                 try:
                     response = self.backend.complete(self._messages, self.registry.schemas())
                 except LLMError as error:
+                    if self._cancelled:
+                        self._report.cancelled = True
+                        self._report.answer = "Запрос отменён."
+                        return self._finish()
                     self._report.problems.append(f"Ошибка модели: {error}")
                     return self._finish()
 
@@ -413,6 +418,27 @@ class Agent:
                         message_kind="answer",
                     )
                 )
+        if plan.tool in ("find_files", "list_dir") and result.ok and isinstance(
+            result.data, Mapping
+        ):
+            items = result.data.get("items")
+            if isinstance(items, list) and items:
+                shown = [
+                    str(item.get("path", ""))
+                    for item in items[:RESULT_ITEMS_SHOWN]
+                    if isinstance(item, Mapping)
+                ]
+                lines = "\n".join(item for item in shown if item)
+                if lines:
+                    rest = len(items) - len(shown)
+                    tail = f"\n… и ещё {rest}" if rest > 0 else ""
+                    self._events.append(
+                        AgentEvent(
+                            "message",
+                            text=f"{result.message}:\n{lines}{tail}",
+                            message_kind="answer",
+                        )
+                    )
 
     def _turn(
         self,

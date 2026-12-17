@@ -8,9 +8,18 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from PyQt6 import uic
-from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QCloseEvent, QContextMenuEvent, QKeyEvent, QMouseEvent, QResizeEvent
-from PyQt6.QtWidgets import QDialog, QFrame, QLabel, QMenu, QMessageBox, QTextEdit, QWidget
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFrame,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QTextEdit,
+    QWidget,
+)
 
 from agent import Agent, AgentEvent, AgentTurn
 from agent_worker import AgentTask
@@ -35,6 +44,20 @@ TASK_MARKERS = {
 }
 PANEL_BREAKPOINT = 1080
 AUTO_CHAT_NAME_LIMIT = 40
+# Стартовые ширины боковых колонок в QSplitter и зона захвата края окна.
+TASKS_PANEL_WIDTH = 280
+SIDEBAR_WIDTH = 292
+RESIZE_MARGIN = 6
+RESIZE_CURSORS = {
+    Qt.Edge.LeftEdge: Qt.CursorShape.SizeHorCursor,
+    Qt.Edge.RightEdge: Qt.CursorShape.SizeHorCursor,
+    Qt.Edge.TopEdge: Qt.CursorShape.SizeVerCursor,
+    Qt.Edge.BottomEdge: Qt.CursorShape.SizeVerCursor,
+    Qt.Edge.LeftEdge | Qt.Edge.TopEdge: Qt.CursorShape.SizeFDiagCursor,
+    Qt.Edge.RightEdge | Qt.Edge.TopEdge: Qt.CursorShape.SizeBDiagCursor,
+    Qt.Edge.LeftEdge | Qt.Edge.BottomEdge: Qt.CursorShape.SizeBDiagCursor,
+    Qt.Edge.RightEdge | Qt.Edge.BottomEdge: Qt.CursorShape.SizeFDiagCursor,
+}
 
 
 def build_agent(settings: AppSettings, backend: LLMBackend | None = None) -> Agent:
@@ -100,8 +123,9 @@ class MainWindow(QWidget):
     """Главное окно: чаты, ввод запроса, задачи, статус и настройки."""
 
     settings_changed = pyqtSignal(object)
-    # Подсказка из рабочего потока (загрузка модели) — безопасна через сигнал.
+    # Подсказки из рабочего потока (загрузка модели, токены ответа) — через сигнал.
     status_hint = pyqtSignal(str)
+    token_hint = pyqtSignal(str)
 
     def __init__(
         self,
@@ -115,6 +139,20 @@ class MainWindow(QWidget):
         uic.loadUi(str(UI_DIR / "main_window.ui"), self)
         # Своя шапка topbar вместо системного заголовка: иначе два «×».
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
+        # Колонки тянутся мышью; лишнее место всегда уходит центральной панели.
+        self.bodySplitter.setStretchFactor(0, 0)
+        self.bodySplitter.setStretchFactor(1, 1)
+        self.bodySplitter.setStretchFactor(2, 0)
+        self.bodySplitter.setSizes([TASKS_PANEL_WIDTH, 700, SIDEBAR_WIDTH])
+        # Mouse tracking нужен, чтобы курсор на краю окна менялся без нажатия:
+        # дочерние виджеты игнорируют движение и оно доходит до окна.
+        self.setMouseTracking(True)
+        for widget in self.findChildren(QWidget):
+            widget.setMouseTracking(True)
+        QApplication.instance().installEventFilter(self)
+        self._resize_edge = Qt.Edge(0)
+        self._resize_origin = QPoint()
+        self._resize_start = QRect()
         self._store = ChatStore(self._settings.data_dir)
         self._chats = self._store.load()
         self._active_chat_id: str | None = None
@@ -127,12 +165,14 @@ class MainWindow(QWidget):
         self._warmup: AgentTask | None = None
         self._task: AgentTask | None = None
         self._last_activity = time.monotonic()
+        self._stream_label: QLabel | None = None
         self._idle_timer = QTimer(self)
         self._idle_timer.setInterval(30_000)
         self._idle_timer.timeout.connect(self._maybe_unload_model)
         self._idle_timer.start()
         self._connect_signals()
         self.status_hint.connect(lambda text: self.set_status("thinking", text))
+        self.token_hint.connect(self._on_token)
         self._update_panel_buttons()
         self.set_status("idle", "Ожидание запроса")
         self._restore_chats()
@@ -149,6 +189,7 @@ class MainWindow(QWidget):
         self.btnClose.clicked.connect(self.close)
         self.menuBtn.clicked.connect(self._toggle_sidebar)
         self.tasksBtn.clicked.connect(self._toggle_tasks)
+        self.stopBtn.clicked.connect(self._stop_request)
         self.settingsBtn.clicked.connect(self.open_settings)
         self.newChatBtn.clicked.connect(self._new_chat)
 
@@ -179,6 +220,74 @@ class MainWindow(QWidget):
         ):
             button.setProperty("active", visible)
             self._repolish(button)
+
+    def _resize_filter(self, watched: QObject, event: QEvent) -> bool:
+        """Края окна ловим раньше дочерних виджетов: они иначе съедают нажатие."""
+        if (
+            not isinstance(watched, QWidget)
+            or watched.window() is not self
+            or not isinstance(event, QMouseEvent)
+            or self.isMaximized()
+        ):
+            return False
+        pos = watched.mapTo(self, event.position().toPoint())
+        if event.type() == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton:
+                return False
+            edges = self._resize_edges(pos)
+            if not edges:
+                return False
+            self._start_resize(edges, event)
+            return True
+        if event.type() == QEvent.Type.MouseMove:
+            if not event.buttons():
+                self._resize_edge = Qt.Edge(0)
+            elif self._resize_edge:
+                # Композитор не взял resize — тянем сами.
+                self._apply_resize(event.globalPosition().toPoint())
+                return True
+            cursor = RESIZE_CURSORS.get(self._resize_edges(pos), Qt.CursorShape.ArrowCursor)
+            if self.cursor().shape() != cursor:
+                self.setCursor(cursor)
+        elif event.type() == QEvent.Type.MouseButtonRelease:
+            self._resize_edge = Qt.Edge(0)
+        return False
+
+    def _start_resize(self, edges: Qt.Edge, event: QMouseEvent) -> None:
+        """Попросить композитор/WM тянуть край; если не взял — тянем вручную."""
+        self._resize_edge = edges
+        self._resize_origin = event.globalPosition().toPoint()
+        self._resize_start = self.geometry()
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.startSystemResize(edges)
+
+    def _apply_resize(self, pos: QPoint) -> None:
+        """Запасной ручной resize: двигаем ширину/высоту сами."""
+        delta = pos - self._resize_origin
+        geometry = QRect(self._resize_start)
+        if self._resize_edge & Qt.Edge.LeftEdge:
+            geometry.setLeft(geometry.left() + delta.x())
+        if self._resize_edge & Qt.Edge.RightEdge:
+            geometry.setRight(geometry.right() + delta.x())
+        if self._resize_edge & Qt.Edge.TopEdge:
+            geometry.setTop(geometry.top() + delta.y())
+        if self._resize_edge & Qt.Edge.BottomEdge:
+            geometry.setBottom(geometry.bottom() + delta.y())
+        self.setGeometry(geometry.normalized())
+
+    def _resize_edges(self, pos: QPoint) -> Qt.Edge:
+        """Какой край/угол окна под курсором."""
+        edges = Qt.Edge(0)
+        if pos.x() <= RESIZE_MARGIN:
+            edges |= Qt.Edge.LeftEdge
+        elif pos.x() >= self.width() - RESIZE_MARGIN:
+            edges |= Qt.Edge.RightEdge
+        if pos.y() <= RESIZE_MARGIN:
+            edges |= Qt.Edge.TopEdge
+        elif pos.y() >= self.height() - RESIZE_MARGIN:
+            edges |= Qt.Edge.BottomEdge
+        return edges
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -212,9 +321,38 @@ class MainWindow(QWidget):
         return (self._settings.llm_backend, self._settings.model_path, self._settings.models_dir)
 
     def _attach_status_hint(self, backend: LLMBackend) -> None:
-        """Показать «Загружаю модель…», пока llama-server ещё грузится."""
+        """Показать «Загружаю модель…» и стримить ответ из рабочего потока."""
         if hasattr(backend, "on_status"):
             backend.on_status = self.status_hint.emit  # type: ignore[attr-defined]
+        if hasattr(backend, "on_token"):
+            backend.on_token = self.token_hint.emit  # type: ignore[attr-defined]
+
+    def _on_token(self, text: str) -> None:
+        """Дописать текст ответа в текущее сообщение по мере генерации."""
+        if not text:
+            return
+        if self._stream_label is None:
+            label = QLabel("", self.transcriptContent)
+            label.setProperty("kind", "answer")
+            label.setWordWrap(True)
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout = self.transcriptLayout
+            layout.insertWidget(max(0, layout.count() - 1), label)
+            self._stream_label = label
+        self._stream_label.setText(self._stream_label.text() + text)
+        self._scroll_transcript_to_bottom()
+
+    def _stop_request(self) -> None:
+        """Прервать текущий запрос: цикл и поток llama-server."""
+        agent = self._agent
+        backend = self._backend
+        if agent is None and backend is None:
+            return
+        if agent is not None:
+            agent.cancel()
+        if backend is not None and hasattr(backend, "abort"):
+            backend.abort()  # type: ignore[attr-defined]
+        self.set_status("thinking", "Останавливаю…")
 
     def _prepare_backend(self) -> None:
         """Закрыть старый бэкенд, если сменились бэкенд или модель."""
@@ -620,10 +758,12 @@ class MainWindow(QWidget):
 
         self._set_busy(False)
         self._agent = None
+        self._stream_label = None
 
     def _on_agent_failure(self, chat_id: str, message: str) -> None:
         logger.warning("Агентный цикл завершился ошибкой: %s", message)
         self._last_activity = time.monotonic()
+        self._stream_label = None
         self._append_agent_message(chat_id, "info", f"Ошибка агента: {message}")
         self.set_status("error", "Ошибка агента")
         self._set_busy(False)
@@ -634,13 +774,21 @@ class MainWindow(QWidget):
         if event.kind == "status":
             self.set_status(event.state, event.text)
         elif event.kind == "message":
-            self._append_agent_message(chat_id, event.message_kind, event.text)
+            streamed = self._stream_label is not None and event.message_kind == "answer"
+            if streamed and self._stream_label is not None:
+                self._stream_label.setText(event.text)
+                self._stream_label = None
+            self._append_agent_message(
+                chat_id, event.message_kind, event.text, display=not streamed
+            )
         elif event.kind == "tasks":
             self.set_tasks(
                 [TaskItem(step.title, step.status, step.detail) for step in event.tasks]
             )
 
-    def _append_agent_message(self, chat_id: str, kind: str, text: str) -> None:
+    def _append_agent_message(
+        self, chat_id: str, kind: str, text: str, *, display: bool = True
+    ) -> None:
         """Добавить сообщение агента в историю и, если чат активен, в ленту."""
         if not text:
             return
@@ -649,7 +797,7 @@ class MainWindow(QWidget):
             return
         chat.messages.append(ChatMessage(kind=kind, text=text))
         chat.updated_at = utc_now_iso()
-        if chat.id == self._active_chat_id:
+        if display and chat.id == self._active_chat_id:
             self._append_message(kind, text)
 
     def _set_busy(self, busy: bool) -> None:
@@ -661,6 +809,7 @@ class MainWindow(QWidget):
             self.followupSend,
         ):
             widget.setEnabled(not busy)
+        self.stopBtn.setEnabled(busy)
 
     def _append_message(self, kind: str, text: str) -> None:
         label = QLabel(text, self.transcriptContent)
@@ -738,6 +887,8 @@ class MainWindow(QWidget):
         ).warning
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self._resize_filter(watched, event):
+            return True
         if watched in (self.promptInput, self.followupInput):
             if event.type() == QEvent.Type.KeyPress:
                 key_event = event

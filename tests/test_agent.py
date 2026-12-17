@@ -598,3 +598,55 @@ def test_agent_shows_read_file_content_itself() -> None:
         if event.kind == "message" and event.message_kind == "answer"
     ]
     assert any("/tmp/a.json" in text and "{}" in text for text in answers)
+
+
+class FindStub(Tool):
+    name = "find_files"
+    description = "Ищет файлы."
+    parameters = {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": False,
+    }
+
+    def plan(self, arguments: Any) -> ToolPlan:
+        args = self.validate(arguments)
+        return ToolPlan(
+            self.name,
+            args,
+            RiskDecision(RiskLevel.SAFE, "Поиск"),
+            f"Найти в {args['path']}",
+            reversible=True,
+        )
+
+    def _execute(self, arguments: dict[str, Any], *, confirmed: bool) -> ToolResult:
+        return ToolResult(
+            True,
+            "Найдено: 2",
+            {
+                "count": 2,
+                "items": [
+                    {"path": "/home/u/a/opencode.json"},
+                    {"path": "/home/u/b/opencode.json"},
+                ],
+            },
+        )
+
+
+def test_agent_shows_found_paths_itself() -> None:
+    backend = script(
+        MockStep(tool="find_files", arguments={"path": "~"}),
+        MockStep(reply="Найдено два файла."),
+    )
+    agent = make_agent(backend, FindStub(PathPolicy()))
+
+    turn = agent.start("найди opencode.json")
+
+    answers = [
+        event.text
+        for event in turn.events
+        if event.kind == "message" and event.message_kind == "answer"
+    ]
+    assert any("/home/u/a/opencode.json" in text for text in answers)
+    assert any("/home/u/b/opencode.json" in text for text in answers)

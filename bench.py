@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from distro import detect_distro
+from hardware import backend_env
 from llm import DEFAULT_CONTEXT, DEFAULT_MAX_TOKENS, build_system_prompt, find_llama_server
 from tools import ToolRegistry, default_tools
 
@@ -100,7 +101,8 @@ def main():
     parser.add_argument("--server", default=None)
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--runs", type=int, default=2)
-    parser.add_argument("--backend", default=str(BACKEND_DIR / "libggml-cpu-haswell.so"))
+    parser.add_argument("--backend", default=None)
+    parser.add_argument("--ngl", type=int, default=0)
     parser.add_argument("--thinking", action="store_true")
     parser.add_argument("--fewshot", action="store_true")
     args = parser.parse_args()
@@ -108,14 +110,19 @@ def main():
     model = args.model or str(MODELS_DIR / "Qwen3.5-4B-Q4_K_M.gguf")
     server = find_llama_server(args.server)
     env = dict(os.environ)
-    if Path(args.backend).is_file():
+    if args.backend:
         env["GGML_BACKEND_PATH"] = args.backend
+    else:
+        env = backend_env(server)
     port = free_port()
+    command = [
+        server, "-m", model, "-c", str(DEFAULT_CONTEXT), "-t", str(args.threads),
+        "--port", str(port), "--no-webui",
+    ]
+    if args.ngl:
+        command.extend(["-ngl", str(args.ngl)])
     proc = subprocess.Popen(
-        [
-            server, "-m", model, "-c", str(DEFAULT_CONTEXT), "-t", str(args.threads),
-            "--port", str(port), "--no-webui",
-        ],
+        command,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
         start_new_session=True,

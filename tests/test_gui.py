@@ -9,8 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QFontDatabase
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QFontDatabase, QMouseEvent
 from PyQt6.QtWidgets import QApplication, QDialog
 
 from agent import Agent
@@ -65,6 +65,62 @@ def wait_for_agent(qtbot, window: MainWindow) -> None:
         lambda: window.statusText.property("state") in {"done", "error"},
         timeout=5000,
     )
+
+
+def test_window_panels_and_edges_are_resizable(qtbot, settings: AppSettings) -> None:
+    """Колонки живут в QSplitter, а frameless-окно resize'ится за край."""
+    window = MainWindow(settings, agent_factory=agent_factory())
+    qtbot.addWidget(window)
+    window.resize(1400, 900)
+    window.tasksPanel.setVisible(True)
+    window.show()
+    qtbot.waitExposed(window)
+
+    window.bodySplitter.setSizes([360, 708, 320])
+    assert abs(window.tasksPanel.width() - 360) <= 2
+    assert abs(window.sidebar.width() - 320) <= 2
+
+    corner = QPoint(window.width() - 1, window.height() - 1)
+    assert window._resize_edges(corner) == Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+    assert window._resize_edges(QPoint(1, 1)) == Qt.Edge.LeftEdge | Qt.Edge.TopEdge
+    assert window._resize_edges(QPoint(window.width() // 2, 1)) == Qt.Edge.TopEdge
+    assert window._resize_edges(QPoint(window.width() // 2, window.height() // 2)) == Qt.Edge(0)
+
+
+def test_window_resizes_by_dragging_edge(qtbot, settings: AppSettings) -> None:
+    """Тянем нижний правый угол мышью: окно становится меньше."""
+    window = MainWindow(settings, agent_factory=agent_factory())
+    qtbot.addWidget(window)
+    window.resize(1200, 800)
+    window.show()
+    qtbot.waitExposed(window)
+
+    start = window.size()
+    corner = QPoint(window.width() - 2, window.height() - 2)
+    # Нажатие уходит в дочерний виджет под курсором — фильтр окна должен его перехватить.
+    target = window.childAt(corner) or window
+
+    def send_mouse(event_type: QEvent.Type, pos: QPoint, buttons: Qt.MouseButton) -> None:
+        QApplication.sendEvent(
+            target,
+            QMouseEvent(
+                event_type,
+                QPointF(target.mapFrom(window, pos)),
+                QPointF(window.mapToGlobal(pos)),
+                buttons,
+                buttons,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+
+    send_mouse(QEvent.Type.MouseMove, corner, Qt.MouseButton.NoButton)
+    assert window.cursor().shape() == Qt.CursorShape.SizeFDiagCursor
+
+    send_mouse(QEvent.Type.MouseButtonPress, corner, Qt.MouseButton.LeftButton)
+    send_mouse(QEvent.Type.MouseMove, corner - QPoint(60, 40), Qt.MouseButton.LeftButton)
+    send_mouse(QEvent.Type.MouseButtonRelease, corner - QPoint(60, 40), Qt.MouseButton.NoButton)
+
+    assert (window.width(), window.height()) == (start.width() - 60, start.height() - 40)
 
 
 def test_window_warms_up_model_when_enabled(qtbot, settings: AppSettings) -> None:
@@ -763,3 +819,34 @@ def test_window_unloads_model_after_idle(qtbot, settings: AppSettings) -> None:
     assert closed == [True]
     assert window._backend is None
     assert "выгружена" in window.statusText.text()
+
+
+def test_stop_button_cancels_running_request(qtbot, settings: AppSettings) -> None:
+    window = MainWindow(settings, agent_factory=agent_factory(MockStep(reply="Готово.")))
+    qtbot.addWidget(window)
+
+    class FakeAgent:
+        cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    class FakeBackend:
+        aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    agent = FakeAgent()
+    backend = FakeBackend()
+    assert not window.stopBtn.isEnabled()
+    window._agent = agent
+    window._backend = backend
+    window._set_busy(True)
+    assert window.stopBtn.isEnabled()
+
+    window.stopBtn.click()
+
+    assert agent.cancelled
+    assert backend.aborted
+    assert "Останавливаю" in window.statusText.text()

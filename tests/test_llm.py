@@ -324,3 +324,51 @@ def test_create_backend_maps_device_to_gpu_layers(
 
     assert auto.n_gpu_layers == llm.GPU_OFFLOAD_LAYERS
     assert cpu.n_gpu_layers == 0
+
+
+def test_reply_stream_emits_only_answer_text() -> None:
+    chunks: list[str] = []
+    stream = llm._ReplyStream(chunks.append)
+
+    for part in (
+        '{"intent":"answer","tool',
+        'calls":[],"reply":"Прив',
+        'ет, \\"мир\\"!"}',
+    ):
+        stream.feed(part)
+
+    assert "".join(chunks) == 'Привет, "мир"!'
+
+
+def test_reply_stream_ignores_tool_calls() -> None:
+    chunks: list[str] = []
+    stream = llm._ReplyStream(chunks.append)
+
+    stream.feed('{"intent":"call","tool_calls":[{"tool":"mkdir","args":{}}],"reply":"Создам."}')
+
+    assert chunks == []
+
+
+def test_consume_stream_accumulates_and_streams() -> None:
+    backend = _llama_backend()
+    tokens: list[str] = []
+    backend.on_token = tokens.append
+    backend._aborted = False
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"{\\"intent\\":\\"answer\\","}}]}\n',
+        b'data: {"choices":[{"delta":{"content":"\\"tool_calls\\":[],\\"reply\\":\\"ok\\"}"}}]}\n',
+        b"data: [DONE]\n",
+    ]
+
+    result = backend._consume_stream(lines)
+
+    assert "ok" in result
+    assert "".join(tokens) == "ok"
+
+
+def test_consume_stream_aborts() -> None:
+    backend = _llama_backend()
+    backend._aborted = True
+
+    with pytest.raises(LLMError, match="отменён"):
+        backend._consume_stream([b"data: {}\n"])

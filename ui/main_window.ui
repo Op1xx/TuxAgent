@@ -108,6 +108,34 @@
        </widget>
       </item>
       <item>
+       <widget class="QPushButton" name="stopBtn">
+        <property name="minimumSize">
+         <size>
+          <width>32</width>
+          <height>32</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>32</width>
+          <height>32</height>
+         </size>
+        </property>
+        <property name="cursor">
+         <cursorShape>PointingHandCursor</cursorShape>
+        </property>
+        <property name="toolTip">
+         <string>Остановить текущий запрос</string>
+        </property>
+        <property name="text">
+         <string>■</string>
+        </property>
+        <property name="enabled">
+         <bool>false</bool>
+        </property>
+       </widget>
+      </item>
+      <item>
        <spacer name="spacer_1">
         <property name="orientation">
          <enum>Qt::Orientation::Horizontal</enum>
@@ -237,39 +265,32 @@
     </widget>
    </item>
    <item>
-    <layout class="QHBoxLayout" name="bodyLayout">
-     <property name="spacing">
-      <number>0</number>
+    <widget class="QSplitter" name="bodySplitter">
+     <property name="childrenCollapsible">
+      <bool>false</bool>
      </property>
-     <property name="leftMargin">
-      <number>0</number>
+     <property name="handleWidth">
+      <number>6</number>
      </property>
-     <property name="topMargin">
-      <number>0</number>
+     <property name="orientation">
+      <enum>Qt::Orientation::Horizontal</enum>
      </property>
-     <property name="rightMargin">
-      <number>0</number>
-     </property>
-     <property name="bottomMargin">
-      <number>0</number>
-     </property>
-     <item>
       <widget class="QFrame" name="tasksPanel">
        <property name="sizePolicy">
-        <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
+        <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
          <horstretch>0</horstretch>
          <verstretch>0</verstretch>
         </sizepolicy>
        </property>
        <property name="minimumSize">
         <size>
-         <width>280</width>
+         <width>220</width>
          <height>0</height>
         </size>
        </property>
        <property name="maximumSize">
         <size>
-         <width>280</width>
+         <width>16777215</width>
          <height>16777215</height>
         </size>
        </property>
@@ -430,8 +451,6 @@
         </item>
        </layout>
       </widget>
-     </item>
-     <item>
       <widget class="QFrame" name="main">
        <property name="sizePolicy">
         <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
@@ -1092,24 +1111,22 @@
         </item>
        </layout>
       </widget>
-     </item>
-     <item>
       <widget class="QFrame" name="sidebar">
        <property name="sizePolicy">
-        <sizepolicy hsizetype="Fixed" vsizetype="Preferred">
+        <sizepolicy hsizetype="Preferred" vsizetype="Preferred">
          <horstretch>0</horstretch>
          <verstretch>0</verstretch>
         </sizepolicy>
        </property>
        <property name="minimumSize">
         <size>
-         <width>292</width>
+         <width>220</width>
          <height>0</height>
         </size>
        </property>
        <property name="maximumSize">
         <size>
-         <width>292</width>
+         <width>16777215</width>
          <height>16777215</height>
         </size>
        </property>
@@ -1387,8 +1404,7 @@
         </item>
        </layout>
       </widget>
-     </item>
-    </layout>
+    </widget>
    </item>
   </layout>
  </widget>

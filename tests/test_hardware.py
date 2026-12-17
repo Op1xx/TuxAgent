@@ -107,3 +107,29 @@ def test_check_devices_without_model(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert statuses["cpu"].available
     assert not statuses["gpu"].available
+
+
+def test_backend_env_finds_cuda_next_to_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GGML_BACKEND_PATH", raising=False)
+    server = tmp_path / "llama-server"
+    server.write_text("", encoding="utf-8")
+    cuda_dir = tmp_path / "cuda_v13"
+    cuda_dir.mkdir()
+    library = cuda_dir / "libggml-cuda.so"
+    library.write_text("", encoding="utf-8")
+
+    env = hardware.backend_env(server)
+
+    assert env["GGML_BACKEND_PATH"] == str(library)
+
+
+def test_backend_env_keeps_explicit_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GGML_BACKEND_PATH", "/custom/libggml-cuda.so")
+
+    env = hardware.backend_env(tmp_path / "llama-server")
+
+    assert env["GGML_BACKEND_PATH"] == "/custom/libggml-cuda.so"

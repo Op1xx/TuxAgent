@@ -103,6 +103,12 @@ QFrame[task="true"][status="running"] QLabel[taskMarker="true"] { color: #a477ed
 QFrame[task="true"][status="done"] QLabel[taskMarker="true"] { color: #78c99a; }
 QFrame[task="true"][status="error"] QLabel[taskMarker="true"] { color: #ff8b9a; }
 
+/* ── ручки QSplitter: колонки тянутся мышью ── */
+QSplitter#bodySplitter { background: transparent; }
+QSplitter#bodySplitter::handle { background: transparent; }
+QSplitter#bodySplitter::handle:hover { background: #2a2632; }
+QSplitter#bodySplitter::handle:pressed { background: #a477ed; }
+
 /* ── сайдбар ── */
 QFrame#sidebar { background: rgba(13,13,16,245); border: 1px solid #29262e; border-left: 1px solid #39313f; }
 QLabel#sideTitle { font-family: "Space Grotesk"; font-size: 18px; font-weight: 600; }

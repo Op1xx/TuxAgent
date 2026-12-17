@@ -110,7 +110,7 @@ def test_non_recursive_read_of_protected_file_is_safe(policy: PathPolicy) -> Non
     assert decision.level is RiskLevel.SAFE
 
 
-def test_recursive_read_outside_allowed_roots_requires_confirmation(
+def test_recursive_read_outside_allowed_roots_is_safe(
     home: Path, tmp_path: Path
 ) -> None:
     policy = PathPolicy(
@@ -119,7 +119,7 @@ def test_recursive_read_outside_allowed_roots_requires_confirmation(
     )
     decision = policy.check(tmp_path / "outside", Operation.LIST, recursive=True)
 
-    assert decision.level is RiskLevel.CONFIRM
+    assert decision.level is RiskLevel.SAFE
 
 
 def test_parent_traversal_does_not_bypass_policy(home: Path) -> None:

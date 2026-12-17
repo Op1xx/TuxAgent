@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from hardware import backend_env
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_SCENARIOS_PATH = (
@@ -457,8 +459,8 @@ def build_system_prompt(
         "- Если просят найти файлы — вызывай find_files и не спрашивай, что делать с результатом.\n"
         "- Если просят прочитать, показать или проверить содержимое файла — вызывай read_file,\n"
         "  не отвечай по памяти и не выдумывай содержимое.\n"
-        "- Содержимое read_file приложение показывает пользователю само: не пересказывай\n"
-        "  файл и не копируй его в ответ, ответь одной короткой фразой.\n"
+        "- Содержимое read_file и списки find_files/list_dir приложение показывает\n"
+        "  пользователю само: не пересказывай и не копируй их в ответ, ответь коротко.\n"
         "- Перед edit_file сначала прочитай файл через read_file, если его содержимое ещё\n"
         "  не пришло в результате инструмента.\n"
         "- Если просят проверить пакет — вызывай package_is_installed с именем пакета,\n"
@@ -505,6 +507,84 @@ def build_response_schema(tools: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         },
         "required": ["intent", "tool_calls", "reply"],
     }
+
+
+_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}
+
+
+class _ReplyStream:
+    """Достаёт строку ``reply`` из JSON-потока, пока модель её пишет.
+
+    Ответ модели — JSON (``intent``/``tool_calls``/``reply``), поэтому в чат
+    нельзя лить сырые токены. Показываем только текст ``reply`` и только для
+    ``intent=answer``: промежуточные «Проверю пакет…» в чат не нужны.
+    """
+
+    def __init__(self, emit: Callable[[str], None]) -> None:
+        self._emit = emit
+        self._text = ""
+        self._start: int | None = None
+        self._pos = 0
+        self._finished = False
+        self._intent_known = False
+
+    def feed(self, chunk: str) -> None:
+        if self._finished:
+            return
+        self._text += chunk
+        if not self._intent_known and not self._check_intent():
+            return
+        if self._finished:
+            return
+        if self._start is None:
+            marker = '"reply":"'
+            index = self._text.find(marker)
+            if index < 0:
+                return
+            self._start = index + len(marker)
+            self._pos = self._start
+
+        text = self._text
+        out: list[str] = []
+        index = self._pos
+        while index < len(text):
+            char = text[index]
+            if char == "\\":
+                if index + 1 >= len(text):
+                    break
+                escape = text[index + 1]
+                if escape == "u":
+                    if index + 5 >= len(text):
+                        break
+                    out.append(chr(int(text[index + 2 : index + 6], 16)))
+                    index += 6
+                else:
+                    out.append(_ESCAPES.get(escape, escape))
+                    index += 2
+                continue
+            if char == '"':
+                self._finished = True
+                index += 1
+                break
+            out.append(char)
+            index += 1
+        self._pos = index
+        if out:
+            self._emit("".join(out))
+
+    def _check_intent(self) -> bool:
+        """Стримим только ответы без инструментов; intent идёт первым ключом."""
+        marker = '"intent":"'
+        index = self._text.find(marker)
+        if index < 0:
+            return False
+        end = self._text.find('"', index + len(marker))
+        if end < 0:
+            return False
+        self._intent_known = True
+        if self._text[index + len(marker) : end] != "answer":
+            self._finished = True
+        return True
 
 
 def find_llama_server(explicit: str | Path | None = None) -> str:
@@ -599,7 +679,17 @@ class LlamaCppBackend:
         self._process: subprocess.Popen[bytes] | None = None
         self._port: int | None = None
         self.on_status: Callable[[str], None] | None = None
+        self.on_token: Callable[[str], None] | None = None
         self._structured = True
+        self._aborted = False
+
+    def abort(self) -> None:
+        """Прервать текущий запрос: поток закроется на ближайшем токене."""
+        self._aborted = True
+
+    def _emit_token(self, text: str) -> None:
+        if self.on_token is not None:
+            self.on_token(text)
 
     def _notify(self, text: str) -> None:
         """Сообщить GUI о ходе загрузки модели (вызывается из рабочего потока)."""
@@ -616,6 +706,7 @@ class LlamaCppBackend:
     ) -> LLMResponse:
         """Отправить диалог в llama-server и разобрать JSON-ответ."""
         self._ensure_server()
+        self._aborted = False
         system_prompt = build_system_prompt(tools, distro_name=self.distro_name)
         budget = int(
             (self.n_ctx - DEFAULT_MAX_TOKENS - PROMPT_RESERVE_TOKENS) * CHARS_PER_TOKEN
@@ -627,7 +718,7 @@ class LlamaCppBackend:
             ],
             "temperature": 0,
             "max_tokens": DEFAULT_MAX_TOKENS,
-            "stream": False,
+            "stream": True,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         if self._structured:
@@ -636,7 +727,7 @@ class LlamaCppBackend:
                 "json_schema": {"name": "tuxagent", "schema": build_response_schema(tools)},
             }
         try:
-            content = self._post(payload)
+            content = self._post(payload, stream=True)
         except LLMError as error:
             message = str(error)
             if not self._structured or "HTTP 400" not in message or "контекст" in message:
@@ -644,7 +735,7 @@ class LlamaCppBackend:
             logger.warning("llama-server не принял response_format, повтор без грамматики")
             self._structured = False
             payload.pop("response_format", None)
-            content = self._post(payload)
+            content = self._post(payload, stream=True)
         return parse_llm_response(content)
     def warmup(self, tools: Sequence[Mapping[str, Any]]) -> None:
         """Загрузить модель и прогреть кэш промпта до первого запроса."""
@@ -728,6 +819,7 @@ class LlamaCppBackend:
                 stdout=log_stream,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                env=backend_env(self.server_path),
             )
         except OSError as error:
             raise LLMError(f"Не удалось запустить llama-server: {error}") from error
@@ -759,7 +851,13 @@ class LlamaCppBackend:
             return f"{prefix}. {tail.strip()}"
         return prefix
 
-    def _post(self, payload: Mapping[str, Any], *, expect_content: bool = True) -> str:
+    def _post(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        expect_content: bool = True,
+        stream: bool = False,
+    ) -> str:
         if self._port is None:
             raise LLMError("llama-server не запущен")
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -768,6 +866,10 @@ class LlamaCppBackend:
             data=data,
             headers={"Content-Type": "application/json"},
         )
+        if stream:
+            with self._open(request) as response:
+                return self._consume_stream(response)
+
         raw = self._read(request)
 
         try:
@@ -785,8 +887,8 @@ class LlamaCppBackend:
             raise LLMError("llama-server вернул пустой ответ")
         return content
 
-    def _read(self, request: urllib.request.Request) -> str:
-        """Прочитать ответ сервера, дожидаясь окончания загрузки модели.
+    def _open(self, request: urllib.request.Request) -> Any:
+        """Открыть соединение, дождавшись окончания загрузки модели.
 
         Пока модель грузится, ``/health`` уже может отвечать 200, а
         ``/v1/chat/completions`` — 503 ``Loading model``. Повторяем запрос,
@@ -796,11 +898,10 @@ class LlamaCppBackend:
         waiting = False
         while True:
             try:
-                with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
-                    raw = response.read().decode("utf-8", errors="replace")
+                response = urllib.request.urlopen(request, timeout=self.request_timeout)
                 if waiting:
                     self._notify("Думаю…")
-                return raw
+                return response
             except urllib.error.HTTPError as error:
                 body = error.read().decode("utf-8", errors="replace")
                 if error.code == 400 and "context size" in body.lower():
@@ -821,6 +922,35 @@ class LlamaCppBackend:
                 raise LLMError(f"llama-server HTTP {error.code}: {body[:500]}") from error
             except (urllib.error.URLError, TimeoutError, OSError) as error:
                 raise LLMError(f"llama-server недоступен: {error}") from error
+
+    def _read(self, request: urllib.request.Request) -> str:
+        with self._open(request) as response:
+            return response.read().decode("utf-8", errors="replace")
+
+    def _consume_stream(self, response: Any) -> str:
+        """Собрать SSE-поток: вернуть полный JSON ответа и отдать текст reply."""
+        parts: list[str] = []
+        reply = _ReplyStream(self._emit_token)
+        for raw in response:
+            if self._aborted:
+                raise LLMError("Запрос отменён")
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            choices = event.get("choices") or []
+            delta = choices[0].get("delta", {}) if choices else {}
+            chunk = delta.get("content") or ""
+            if chunk:
+                parts.append(chunk)
+                reply.feed(chunk)
+        return "".join(parts)
 
     def close(self) -> None:
         """Остановить llama-server, если он был запущен этим бэкендом."""

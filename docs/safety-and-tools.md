@@ -32,7 +32,7 @@ tool call
 | Операция | Внутри `~` и `/tmp` | Вне `~` и `/tmp` | Защищённый путь |
 |---|---|---|---|
 | чтение / листинг без рекурсии | `safe` | `safe` | `safe` |
-| рекурсивное чтение / поиск | `safe` | `confirm` | `deny` |
+| рекурсивное чтение / поиск | `safe` | `safe` | `deny` |
 | `mkdir` / запись | `safe` | `confirm` | `/etc` — `confirm`; `/usr`, `/boot`, `/dev`, `/proc`, `/sys`, `/var/lib` — `deny` |
 | перемещение / удаление | `confirm` | `confirm` | `deny` |
 | удаление корня `~` или `/tmp` | `deny` | — | — |

@@ -406,6 +406,11 @@ class FindFilesTool(_PathTool):
             raise ToolValidationError("Шаблон должен быть именем файла, а не путём")
         recursive = args["recursive"]
         decision = self._decision(resolved, recursive=recursive)
+        if decision.level is RiskLevel.DENY and resolved == Path("/"):
+            decision = RiskDecision(
+                decision.level,
+                f'{decision.reason}. Укажите path="~" для поиска в домашнем каталоге',
+            )
         mode = "рекурсивно" if recursive else "без рекурсии"
         return ToolPlan(
             self.name,
