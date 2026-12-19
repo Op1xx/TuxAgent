@@ -234,6 +234,12 @@ runs/
 checkpoints/
 wandb/
 
+# TuxAgent: derived exports of the dataset (the source JSONL is committed)
+datasets/train.jsonl
+datasets/val.jsonl
+datasets/test.jsonl
+datasets/messages.jsonl
+
 # TuxAgent: packaging
 *.AppImage
 *.AppImage.zsync

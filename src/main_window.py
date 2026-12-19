@@ -166,6 +166,8 @@ class MainWindow(QWidget):
         self._task: AgentTask | None = None
         self._last_activity = time.monotonic()
         self._stream_label: QLabel | None = None
+        self._chat_tasks: dict[str, list[TaskItem]] = {}
+        self._task_base: dict[str, int] = {}
         self._idle_timer = QTimer(self)
         self._idle_timer.setInterval(30_000)
         self._idle_timer.timeout.connect(self._maybe_unload_model)
@@ -575,6 +577,8 @@ class MainWindow(QWidget):
         index = self._chats.index(chat)
         was_active = chat.id == self._active_chat_id
         self._chats.pop(index)
+        self._chat_tasks.pop(chat_id, None)
+        self._task_base.pop(chat_id, None)
 
         if not self._chats:
             self._active_chat_id = None
@@ -621,6 +625,7 @@ class MainWindow(QWidget):
         self._render_transcript(chat)
         self.stack.setCurrentIndex(1 if chat.messages else 0)
         self.set_task_context(chat.name, self._task_preview(chat))
+        self.set_tasks(self._chat_tasks.get(chat_id, []))
 
     @staticmethod
     def _task_preview(chat: ChatSession) -> str:
@@ -705,6 +710,7 @@ class MainWindow(QWidget):
 
     def _start_agent(self, chat_id: str, request: str) -> None:
         """Собрать агента и запустить первую фазу запроса."""
+        self._task_base[chat_id] = len(self._chat_tasks.get(chat_id, []))
         self._prepare_backend()
         try:
             agent = self._agent_factory(self._settings, self._backend)
@@ -782,9 +788,12 @@ class MainWindow(QWidget):
                 chat_id, event.message_kind, event.text, display=not streamed
             )
         elif event.kind == "tasks":
-            self.set_tasks(
-                [TaskItem(step.title, step.status, step.detail) for step in event.tasks]
-            )
+            current = [TaskItem(step.title, step.status, step.detail) for step in event.tasks]
+            base = self._task_base.get(chat_id, 0)
+            previous = self._chat_tasks.get(chat_id, [])[:base]
+            merged = previous + current
+            self._chat_tasks[chat_id] = merged
+            self.set_tasks(merged)
 
     def _append_agent_message(
         self, chat_id: str, kind: str, text: str, *, display: bool = True
@@ -844,6 +853,9 @@ class MainWindow(QWidget):
         self.promptInput.clear()
         self.followupInput.clear()
         self.stack.setCurrentIndex(0)
+        if chat is not None:
+            self._chat_tasks.pop(chat.id, None)
+            self._task_base.pop(chat.id, None)
         self.set_tasks([])
         self.set_task_context(chat.name if chat is not None else "Новый чат", "")
         if saved:

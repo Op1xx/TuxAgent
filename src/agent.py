@@ -176,9 +176,14 @@ class ToolExecutor:
             pool.shutdown(wait=False)
 
 
-def _render_call(call: ToolCall) -> str:
+def _render_call(call: ToolCall, reply: str = "") -> str:
+    """Предыдущий ответ модели в том же JSON-контракте, что она должна выдавать."""
     return json.dumps(
-        {"tool": call.name, "arguments": call.arguments},
+        {
+            "intent": "call",
+            "tool_calls": [{"tool": call.name, "args": call.arguments}],
+            "reply": reply,
+        },
         ensure_ascii=False,
         default=str,
     )
@@ -227,6 +232,7 @@ class Agent:
         self._pending: ToolPlan | None = None
         self._pending_index: int | None = None
         self._queue: list[ToolCall] = []
+        self._call_reply = ""
         self._repairs = 0
         self._started = False
         self._finished = False
@@ -309,9 +315,10 @@ class Agent:
                     return self._finish()
 
                 self._queue = list(response.tool_calls)
+                self._call_reply = response.content
 
             call = self._queue.pop(0)
-            self._messages.append(Message("assistant", _render_call(call)))
+            self._messages.append(Message("assistant", _render_call(call, self._call_reply)))
             control = self._handle_call(call)
             if control == "pause":
                 return self._turn(pending=self._pending)

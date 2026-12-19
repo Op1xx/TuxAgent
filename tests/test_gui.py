@@ -850,3 +850,30 @@ def test_stop_button_cancels_running_request(qtbot, settings: AppSettings) -> No
     assert agent.cancelled
     assert backend.aborted
     assert "Останавливаю" in window.statusText.text()
+
+
+def test_tasks_panel_accumulates_across_requests(
+    qtbot, qapp: QApplication, settings: AppSettings, tmp_path: Path
+) -> None:
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("x", encoding="utf-8")
+    factory = agent_factory(
+        MockStep(tool="list_dir", arguments={"path": str(folder)}),
+        MockStep(reply="Готово."),
+        tool=ListDirTool(PathPolicy()),
+    )
+    window = MainWindow(settings, agent_factory=factory)
+    qtbot.addWidget(window)
+    window.show()
+
+    window.promptInput.setPlainText("покажи папку")
+    qtbot.mouseClick(window.promptSend, Qt.MouseButton.LeftButton)
+    wait_for_agent(qtbot, window)
+    assert len(window._task_widgets) == 1
+
+    window.followupInput.setPlainText("ещё раз")
+    qtbot.mouseClick(window.followupSend, Qt.MouseButton.LeftButton)
+    wait_for_agent(qtbot, window)
+
+    assert len(window._task_widgets) == 2

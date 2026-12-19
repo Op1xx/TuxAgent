@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Any
@@ -420,6 +421,11 @@ def test_backend_receives_tool_results() -> None:
         message.role == "tool" and "Записано: v" in message.content
         for message in last_messages
     )
+    assistant_messages = [message for message in last_messages if message.role == "assistant"]
+    assert assistant_messages
+    contract = json.loads(assistant_messages[0].content)
+    assert contract["intent"] == "call"
+    assert contract["tool_calls"] == [{"tool": "record", "args": {"value": "v"}}]
 
 
 class FailingPackageManager:

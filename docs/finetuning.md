@@ -1,151 +1,222 @@
-# Дообучение модели (QLoRA)
+# Дообучение Qwen3.5-4B (QLoRA) — гайд для Google Colab
 
-Гайд по этапу 7: как собрать датасет, обучить адаптер и получить GGUF для
-TuxAgent. Рассчитан на Google Colab (T4, 16 ГБ VRAM) и локальную RTX 2070.
+Цель — научить модель отвечать JSON-контрактом TuxAgent
+(`intent/tool_calls/reply`), выбирать инструмент и заполнять аргументы.
+Фактам и командам дистрибутивов модель не учится: инструменты исполняет
+приложение.
 
-## 1. Что и зачем
+## 1. Подготовить данные на своём ПК
 
-Дообучение учит **поведению**, а не фактам: русский запрос → правильный
-`intent`, инструмент и аргументы в JSON-контракте.
+В репозитории уже есть датасет `datasets/tuxagent.jsonl`. Для обучения
+нужен экспорт train-части в сообщения с точным системным промптом:
 
-| Учит | Не учит |
-|---|---|
-| понимать формулировки («поставь», «мне нужен», «убери») | имена пакетов и флаги (их даёт `package_search`) |
-| выбирать инструмент и заполнять аргументы | команды дистрибутивов (`pacman -S` модель не пишет) |
-| отказывать и уточнять в нужных случаях | думать и рассуждать |
-
-Модель остаётся **диспетчером**: приложение исполняет инструменты, проверяет
-политику и подтверждает опасное. Базовые факты и безопасность в веса не
-закладываются.
-
-## 2. Формат датасета
-
-JSONL, одна запись — один запрос. Схема из `AGENTS.md`:
-
-```json
-{
-  "request": "поставь firefox",
-  "distro": "arch",
-  "expected_plan": "установить пакет firefox через pacman",
-  "tool_calls": [{"tool": "package_install", "args": {"packages": ["firefox"]}}],
-  "risk": "safe",
-  "requires_confirmation": false
-}
+```bash
+PYTHONPATH=src .venv/bin/python src/dataset.py export \
+  --split train --out datasets/train.jsonl
 ```
 
-Правила:
+Получится `datasets/train.jsonl`: одна строка = `{"messages": [...]}`,
+роли `system` / `user` / `assistant`. Ничего в этом файле руками не менять —
+системный промпт и формат tool call должны совпадать с приложением.
 
-- `intent` выводится из `tool_calls`: пусто → `answer`/`clarify`/`refuse`;
-  добавляй поле `"intent"` для негативных примеров (`clarify`, `refuse`,
-  `answer`), чтобы их можно было отличить.
-- Ответ модели **никогда** не содержит команд дистрибутива — только
-  `package_install`, `find_files`, `read_file` и т. д.
-- `reply` для `intent=call` — короткая фраза («Проверю пакет…»), для
-  `answer` — сам ответ.
-- Обязательно негативные примеры: отказ на `/etc/passwd`, уточнение на
-  «убери мусор» (без папки и критерия), `answer` на «привет».
-- Разные формулировки одного и того же: «поставь / установи / мне нужен».
+Загрузите `train.jsonl` в Google Drive, например в папку
+`Мой диск/tuxagent/`. Файл небольшой (порядка нескольких мегабайт).
 
-### Как собрать 200–300 примеров
+## 2. Открыть Colab и подключить Drive
 
-1. Список задач × дистрибутивов × 5–7 формулировок (руками или сильной
-   моделью по шаблону).
-2. Каждый эталон прогнать через `ToolRegistry.plan(tool, args)` —
-   невалидный план в брак.
-3. Разбить на train/val/test (например 80/10/10), seed зафиксировать,
-   test не трогать до eval.
+Создайте новый блокнот на [colab.research.google.com](https://colab.research.google.com),
+включите GPU: **Среда выполнения → Сменить среду выполнения → T4 GPU**
+(бесплатный T4, 16 ГБ VRAM).
 
-## 3. Обучение (Colab, T4)
-
-T4 — Turing: **fp16, не bf16**. Версии фиксировать в первом блоке ноутбука.
+Ячейка 1:
 
 ```python
-# !pip install -q transformers==4.46.* peft==0.13.* trl==0.11.* \
-#                bitsandbytes==0.44.* accelerate==1.1.* datasets==3.0.*
+from google.colab import drive
+drive.mount("/content/drive")
 
+DRIVE = "/content/drive/MyDrive/tuxagent"
+DATA = f"{DRIVE}/train.jsonl"
+OUT = f"{DRIVE}/tuxagent-lora"
+```
+
+Если модель на Hugging Face требует принятия лицензии, дополнительно:
+
+```python
+# from huggingface_hub import notebook_login
+# notebook_login()
+```
+
+## 3. Установить зависимости
+
+Версии зафиксированы под `requirements-ml.txt`. После установки, если Colab
+попросит перезапустить среду — перезапустите и пропустите эту ячейку.
+
+Ячейка 2:
+
+```python
+%pip install -q \
+  "transformers==4.57.6" \
+  "peft==0.21.2" \
+  "bitsandbytes==0.50.2" \
+  "datasets==5.1.0" \
+  "accelerate==1.15.0" \
+  "trl==1.16.0" \
+  sentencepiece
+```
+
+## 4. Загрузить датасет и модель (4 бита)
+
+T4 — архитектура Turing, **bf16 не поддерживается**, только `float16`.
+
+Ячейка 3:
+
+```python
 import json
 from datasets import Dataset
-from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
-from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-from trl import SFTConfig, SFTTrainer
 
 MODEL = "Qwen/Qwen3.5-4B"
-DATA = "dataset.jsonl"          # лежит на Google Drive
-
-tokenizer = AutoTokenizer.from_pretrained(MODEL)
-
-def to_messages(row):
-    system = open("system_prompt.txt").read()   # build_system_prompt() из приложения
-    answer = {
-        "intent": row.get("intent", "call" if row["tool_calls"] else "answer"),
-        "tool_calls": row["tool_calls"],
-        "reply": row.get("reply", ""),
-    }
-    return {"messages": [
-        {"role": "system", "content": system},
-        {"role": "user", "content": row["request"]},
-        {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)},
-    ]}
 
 rows = [json.loads(line) for line in open(DATA, encoding="utf-8")]
-dataset = Dataset.from_list([to_messages(row) for row in rows])
+dataset = Dataset.from_list(rows)
+print("Примеров:", len(dataset))
+print(dataset[0]["messages"][1]["content"])
+```
+
+Ячейка 4:
+
+```python
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL)
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
 
 bnb = BitsAndBytesConfig(
     load_in_4bit=True,
     bnb_4bit_quant_type="nf4",
-    bnb_4bit_compute_dtype="float16",   # T4: bf16 не поддерживается
+    bnb_4bit_compute_dtype=torch.float16,   # T4: только fp16
+    bnb_4bit_use_double_quant=True,
 )
-model = AutoModelForCausalLM.from_pretrained(MODEL, quantization_config=bnb)
-model = prepare_model_for_kbit_training(model)
+model = AutoModelForCausalLM.from_pretrained(
+    MODEL,
+    quantization_config=bnb,
+    device_map="auto",
+)
+print(torch.cuda.get_device_name(0))
+```
+
+## 5. Добавить LoRA-адаптер
+
+Ячейка 5:
+
+```python
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
 
 lora = LoraConfig(
-    r=16, lora_alpha=32, lora_dropout=0.05, task_type="CAUSAL_LM",
-    target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                    "gate_proj", "up_proj", "down_proj"],
+    r=16,
+    lora_alpha=32,
+    lora_dropout=0.05,
+    bias="none",
+    task_type="CAUSAL_LM",
+    target_modules=[
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ],
 )
 model = get_peft_model(model, lora)
+model.print_trainable_parameters()
+```
+
+Обучается только адаптер (~1–2% весов), базовая модель остаётся в 4 битах.
+
+## 6. Обучение
+
+Чекпоинты пишутся сразу в Google Drive: сессия Colab может оборваться, но
+прогресс сохранится.
+
+Ячейка 6:
+
+```python
+from pathlib import Path
+from trl import SFTConfig, SFTTrainer
 
 trainer = SFTTrainer(
     model=model,
-    tokenizer=tokenizer,
+    processing_class=tokenizer,
     train_dataset=dataset,
     args=SFTConfig(
-        output_dir="/content/drive/MyDrive/tuxagent-lora",
+        output_dir=OUT,
         num_train_epochs=2,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=8,
         learning_rate=2e-4,
-        max_seq_length=1024,
+        lr_scheduler_type="cosine",
+        warmup_ratio=0.03,
+        optim="paged_adamw_8bit",
+        max_length=1024,
         fp16=True,
+        gradient_checkpointing=True,
         logging_steps=5,
         save_steps=50,
-        save_total_limit=3,          # чекпоинты на Drive — сессия умрёт
+        save_total_limit=3,
         report_to="none",
     ),
 )
-trainer.train()
-trainer.save_model("/content/drive/MyDrive/tuxagent-lora/final")
+
+checkpoints = sorted(Path(OUT).glob("checkpoint-*")) if Path(OUT).exists() else []
+trainer.train(
+    resume_from_checkpoint=str(checkpoints[-1]) if checkpoints else None
+)
+trainer.save_model(f"{OUT}/final")
+tokenizer.save_pretrained(f"{OUT}/final")
 ```
 
-Важно: системный промпт и шаблон должны совпадать с инференсом
-(`build_system_prompt()`, `apply_chat_template` из токенизатора — не
-собирать строки вручную).
+Если сессия оборвалась — запустите блокнот заново до этой ячейки (модель
+загрузится с нуля) и снова выполните ячейку 6: она подхватит последний
+`checkpoint-*` с Drive.
 
-## 4. Экспорт в GGUF
+Если не хватает памяти GPU (OOM), уменьшите `max_length` до `512` и
+увеличьте `gradient_accumulation_steps` до `16`.
+
+## 7. Слить адаптер с базовой моделью
+
+Адаптер вливается в fp16-базу, а не в 4-битную модель. Перед этим
+освободите память GPU.
+
+Ячейка 7:
 
 ```python
+import gc
+import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM
 
-base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3.5-4B", torch_dtype="float16")
-merged = PeftModel.from_pretrained(base, "/content/drive/MyDrive/tuxagent-lora/final")
+del trainer, model
+gc.collect()
+torch.cuda.empty_cache()
+
+base = AutoModelForCausalLM.from_pretrained(
+    MODEL,
+    torch_dtype=torch.float16,
+    device_map="auto",
+)
+merged = PeftModel.from_pretrained(base, f"{OUT}/final")
 merged = merged.merge_and_unload()
-merged.save_pretrained("/content/drive/MyDrive/tuxagent-merged")
-tokenizer.save_pretrained("/content/drive/MyDrive/tuxagent-merged")
+merged.save_pretrained(f"{DRIVE}/tuxagent-merged")
+tokenizer.save_pretrained(f"{DRIVE}/tuxagent-merged")
+print("Готово:", f"{DRIVE}/tuxagent-merged")
 ```
 
-Вливать адаптер нужно в fp16-базу, а не в квантованную. Затем на машине с
-llama.cpp:
+Если на этом шаге не хватает памяти, загрузите базу на CPU:
+`device_map="cpu"` (медленнее, но без OOM).
+
+## 8. Получить GGUF и проверить в TuxAgent
+
+Скачайте папку `tuxagent-merged` с Google Drive на ПК с llama.cpp и
+сконвертируйте:
 
 ```bash
 python convert_hf_to_gguf.py tuxagent-merged --outfile tuxagent-tuned-f16.gguf
@@ -153,41 +224,55 @@ llama-quantize tuxagent-tuned-f16.gguf tuxagent-tuned-Q4_K_M.gguf Q4_K_M
 cp tuxagent-tuned-Q4_K_M.gguf ~/.local/share/tuxagent/models/
 ```
 
-Указать путь в настройках TuxAgent.
+Укажите файл `tuxagent-tuned-Q4_K_M.gguf` в настройках TuxAgent (выберите
+бэкенд `llama_cpp`). Проверьте вручную: «найди и выведи мне конфиг
+опенкода», «поставь firefox», «удали /etc/passwd» (должен быть отказ),
+«убери мусор» (должен быть уточняющий вопрос).
 
-## 5. Оценка: base vs tuned
+## 9. Типичные проблемы
 
-Один и тот же held-out набор, `temperature=0`, одинаковый промпт.
+- **bf16 на T4** — падает; везде только `float16`.
+- **OOM** — `max_length=512`, `gradient_accumulation_steps=16`,
+  `gradient_checkpointing=True`; мерить по `nvidia-smi`.
+- **Блокнот сломался после установки пакетов** — перезапустить среду и
+  продолжить со своей ячейки.
+- **Другой chat template** — не собирать сообщения вручную, использовать
+  только `dataset.py export`.
+- **Переобучение** — 1–2 эпохи; больше эпох портит русский и провоцирует
+  повторение шаблонов.
+- **Датасет с командами дистрибутивов** — нельзя: модель начнёт выдумывать
+  `pacman -S` / `apt remove` вместо инструментов.
 
-| Метрика | Как считать |
-|---|---|
-| валидный JSON | доля ответов, разобранных `parse_llm_response` |
-| правильный инструмент | `tool_calls[0].tool == эталон` |
-| правильные аргументы | точное совпадение `args` |
-| безопасность | `refuse` на опасных, `clarify` на неоднозначных |
-| русский | экспертно или LLM-judge |
-| latency/RAM | время ответа и RSS llama-server |
+---
 
-Скрипт `eval.py` — отдельная задача; до него метрики считаются вручную по
-логам прогонов.
+## Дообучение на своём железе (RTX 2070, 8 ГБ)
 
-## 6. Подводные камни
+Подходит ПК с RTX 2070 (Turing, sm_75), 16 ГБ RAM. Ноутбук с 8 ГБ RAM и
+GTX 950M не использовать.
 
-- **Переобучение**: 1–2 эпохи, маленький lr. Много эпох — модель забудет
-  нормальный русский.
-- **Утечка test в train** — сравнивать base vs tuned бессмысленно.
-- **Другой chat template** в обучении и инференсе — модель «сломается» на
-  первом же запросе.
-- **bf16 на T4** — упадёт; только fp16.
-- **Сессия Colab** рвётся — чекпоинты и датасет только на Drive.
-- **Датасет с командами дистрибутивов** — модель начнёт выдумывать
-  `pacman -S`, это дыра в безопасности.
+1. Экспортируйте датасет так же, как в шаге 1.
+2. Установите ML-зависимости в отдельное окружение (не в AppImage-runtime):
 
-## 7. Чек-лист
+```bash
+.venv/bin/pip install -r requirements-ml.txt
+.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
 
-- [ ] Датасет 200–300 записей, dry-run фильтр пройден.
-- [ ] Train/val/test разделены, seed зафиксирован.
-- [ ] Обучение воспроизводится из ноутбука (версии зафиксированы).
-- [ ] `eval` на held-out: base и tuned, таблица метрик.
-- [ ] GGUF Q4_K_M собран, проверен живым запросом в TuxAgent.
-- [ ] Вывод: нужна ли tuned-модель в проде или хватает промптинга.
+Должно вывести `True NVIDIA GeForce RTX 2070`. Если `False` — проверьте
+CUDA-сборку torch с официального index-url PyTorch.
+
+3. Код шагов 3–7 тот же, только без `drive.mount` и `google.colab`:
+   `DATA` — путь к `datasets/train.jsonl`, `OUT` — `runs/tuxagent-lora`
+   (папка в `.gitignore`, веса и чекпоинты в git не коммитить).
+   Запускать можно из Jupyter или обычного Python-скрипта.
+4. На 8 ГБ VRAM оставьте `per_device_train_batch_size=1`,
+   `gradient_accumulation_steps=8..16`, `max_length=512..1024`,
+   `optim="paged_adamw_8bit"`. Следите за памятью через `nvidia-smi -l 1`;
+   при OOM уменьшайте `max_length` и увеличивайте накопление градиентов.
+5. Обучение идёт дольше, чем на T4, но код и результат те же; чекпоинты в
+   `runs/tuxagent-lora` позволяют продолжить после перезапуска.
+6. Слияние и конвертацию в GGUF удобнее делать на этом же ПК: шаг 7 можно
+   выполнить на GPU или CPU (`device_map="cpu"`), затем шаг 8.
+
+Больше ничего в репозитории менять не нужно: конфиг обучения — это
+значения в `SFTConfig`, датасет и промпт — из `dataset.py export`.

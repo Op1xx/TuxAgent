@@ -35,6 +35,9 @@ python3.11 -m venv .venv
 .venv/bin/tuxagent                              # entry point app:main
 .venv/bin/python src/__main__.py
 PYTHONPATH=src .venv/bin/python bench.py --threads 4   # замер модели, см. docs/benchmark.md
+PYTHONPATH=src .venv/bin/python src/dataset.py build      # пересобрать datasets/tuxagent.jsonl
+PYTHONPATH=src .venv/bin/python src/dataset.py validate   # проверить датасет по ToolRegistry
+PYTHONPATH=src .venv/bin/python src/dataset.py export --split train --out datasets/train.jsonl
 QT_QPA_PLATFORM=offscreen .venv/bin/pytest -q
 .venv/bin/pytest tests/test_distro.py::test_detect_astra -q   # один тест
 .venv/bin/ruff check .
@@ -143,7 +146,7 @@ data/                    # runtime: логи, audit, кэш; в git не хра�
 
 Цель — воспроизводимо показать преимущество дообученной модели над базовой, а не просто собрать агента.
 
-- Датасет: JSONL, пример `{request, distro, expected_plan, tool_calls, risk, requires_confirmation}`.
+- Датасет: JSONL `datasets/tuxagent.jsonl` (генерируется `src/dataset_scenarios.py`, проверяется `src/dataset.py`). Запись — сценарий для конкретного дистрибутива: `distro`, `family`, `system`, `split`, `category`, `risk`, `requires_confirmation`, `turns`; первый ход содержит `request`, последующие — `tool_result`; в каждом ходе `intent`, `tool_calls`, `reply`. Split назначается по `scenario_id` (80/10/10), чтобы один сценарий не попал в train и test. Профили: Arch, Debian, Ubuntu, Astra, Fedora, ROSA, openSUSE, ALT. `export` разворачивает сценарии в сообщения ровно как `Agent`: system prompt из `build_system_prompt()`, результат инструмента — `Результат инструмента:\n<json>`, ответ модели — JSON-контракт `intent/tool_calls/reply`.
 - Сравнение base vs tuned на фиксированном held-out наборе; фиксировать seed, версии и конфиги, не переобучаться на eval.
 - Метрики: валидность JSON/tool-call, правильность инструмента и аргументов, отказ от опасных действий, качество русского, latency и RAM на ноутбуке.
 - Не удалять датасеты, конфиги и логи экспериментов. Чекпоинты и веса в git не коммитить; конфиги и eval-скрипты — коммитить.
